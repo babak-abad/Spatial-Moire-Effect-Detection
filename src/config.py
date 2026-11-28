@@ -306,20 +306,6 @@ EVAL_NUM_WORKERS: int = 4
 EVAL_SHUFFLE: bool = False
 CLASSIFICATION_THRESHOLD: float = 0.5
 
-# --- Cross-dataset evaluation (UHDM) -----------------------------------------------------------------
-# Foreign-dataset evaluation of a trained checkpoint (evaluate_uhdm.py). UHDM
-# ships paired moire / gt (clean) image folders per split; a sample's label
-# comes from its folder alone and the UHDM pools are never part of
-# CLEAN_IMAGE_FOLDERS / MOIRE_IMAGE_FOLDERS, so an evaluation here is strictly
-# out-of-distribution. Output filenames are templated per split so train and
-# test evaluations coexist in one directory.
-UHDM_ROOT: Path = REPO_ROOT / "datasets" / "UHDM"
-UHDM_SPLITS: tuple[str, ...] = ("test", "train")
-UHDM_DEFAULT_SPLIT: str = "test"
-UHDM_EVAL_OUTPUT_DIR: Path = REPO_ROOT / "results" / "uhdm_eval"
-UHDM_EVAL_METRICS_FILENAME_TEMPLATE: str = "uhdm_{split}_metrics.json"
-UHDM_EVAL_CONFUSION_MATRIX_FILENAME_TEMPLATE: str = "uhdm_{split}_confusion_matrix.png"
-
 # --- Sample-generation defaults ---------------------------------------------------------------------
 NUM_SAMPLE_IMAGES: int = 4
 NUM_VARIANTS: int = 1

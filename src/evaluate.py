@@ -1,9 +1,12 @@
-"""Evaluate a trained moire detection checkpoint on the foreign UHDM dataset.
+"""Evaluate a trained moire detection checkpoint on clean/moire folder lists.
 
-UHDM ships paired moire / gt (clean) folders per split; the label comes from
-the folder alone, exactly like the pooled-dataset contract. The UHDM pools
-are never part of the training source pools, so this measures
-cross-dataset (out-of-distribution) generalization.
+Default source is the test folder lists from src/config.py —
+CLEAN_IMAGE_FOLDERS_TEST / MOIRE_IMAGE_FOLDERS_TEST, the same lists
+train_baseline.py evaluates after training. Explicit --clean-folders /
+--moire-folders pairs evaluate any other dataset (e.g. the foreign UHDM
+test split) for a cross-dataset (out-of-distribution) check. The label
+always comes from the folder alone, exactly like the pooled-dataset
+contract.
 """
 
 from __future__ import annotations
@@ -36,27 +39,26 @@ from spatial_moire.baseline.model import build_resnet18_classifier, load_model_c
 from config import (  # noqa: E402
     BEST_MODEL_FILENAME,
     CLASSIFICATION_THRESHOLD,
+    CLEAN_IMAGE_FOLDERS_TEST,
     CLEAN_LABEL,
+    CONFUSION_MATRIX_FILENAME,
     DEFAULT_OUTPUT_DIR,
     EVAL_BATCH_SIZE,
     EVAL_NUM_WORKERS,
     EVAL_SHUFFLE,
+    MOIRE_IMAGE_FOLDERS_TEST,
     MOIRE_LABEL,
     PIN_MEMORY,
-    UHDM_DEFAULT_SPLIT,
-    UHDM_EVAL_CONFUSION_MATRIX_FILENAME_TEMPLATE,
-    UHDM_EVAL_METRICS_FILENAME_TEMPLATE,
-    UHDM_EVAL_OUTPUT_DIR,
-    UHDM_ROOT,
-    UHDM_SPLITS,
+    TEST_METRICS_FILENAME,
 )
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate a trained moire detection checkpoint on the UHDM dataset.")
+    parser = argparse.ArgumentParser(description="Evaluate a trained moire detection checkpoint on clean/moire folder lists.")
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help="directory holding the checkpoint")
-    parser.add_argument("--split", type=str, default=UHDM_DEFAULT_SPLIT, choices=list(UHDM_SPLITS))
-    parser.add_argument("--output-dir", type=Path, default=UHDM_EVAL_OUTPUT_DIR)
+    parser.add_argument("--clean-folders", type=Path, nargs="+", default=None, help="clean-class image folders (default: CLEAN_IMAGE_FOLDERS_TEST)")
+    parser.add_argument("--moire-folders", type=Path, nargs="+", default=None, help="moire-class image folders (default: MOIRE_IMAGE_FOLDERS_TEST)")
+    parser.add_argument("--output-dir", type=Path, default=None, help="directory for the metrics and confusion matrix (default: the model directory)")
     parser.add_argument("--batch-size", type=int, default=EVAL_BATCH_SIZE)
     parser.add_argument("--num-workers", type=int, default=EVAL_NUM_WORKERS)
     parser.add_argument("--threshold", type=float, default=CLASSIFICATION_THRESHOLD)
@@ -65,6 +67,13 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if (args.clean_folders is None) != (args.moire_folders is None):
+        raise ValueError("--clean-folders and --moire-folders must be given together")
+    clean_folders = list(args.clean_folders) if args.clean_folders is not None else list(CLEAN_IMAGE_FOLDERS_TEST)
+    moire_folders = list(args.moire_folders) if args.moire_folders is not None else list(MOIRE_IMAGE_FOLDERS_TEST)
+    if not clean_folders and not moire_folders:
+        raise ValueError("no evaluation source: both the clean and moire folder lists are empty")
+    output_dir = args.model_dir if args.output_dir is None else args.output_dir
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"device: {device}", flush=True)
 
@@ -77,11 +86,12 @@ def main() -> None:
     else:
         print(f"loaded checkpoint from epoch {checkpoint['epoch']} (val F1 = {checkpoint['val_f1']:.4f})", flush=True)
 
-    clean_samples = collect_class_samples(folders=[UHDM_ROOT / args.split / "gt"], label=CLEAN_LABEL)
-    moire_samples = collect_class_samples(folders=[UHDM_ROOT / args.split / "moire"], label=MOIRE_LABEL)
+    clean_samples = collect_class_samples(folders=clean_folders, label=CLEAN_LABEL)
+    moire_samples = collect_class_samples(folders=moire_folders, label=MOIRE_LABEL)
     samples = clean_samples + moire_samples
     print(
-        f"UHDM {args.split}: {len(samples)} samples ({len(moire_samples)} moire / {len(clean_samples)} clean)",
+        f"evaluation source: {len(samples)} samples ({len(moire_samples)} moire / {len(clean_samples)} clean)"
+        f" from {len(moire_folders)} moire and {len(clean_folders)} clean folders",
         flush=True,
     )
     dataset = moire_dataset(samples=samples, transform=build_eval_transform())
@@ -100,20 +110,20 @@ def main() -> None:
         probabilities=stats["probabilities"],
         threshold=args.threshold,
     )
-    metrics["dataset"] = f"uhdm_{args.split}"
     metrics["loss"] = stats["loss"]
     metrics["checkpoint_epoch"] = int(checkpoint["epoch"])
-    save_metrics_json(metrics=metrics, path=args.output_dir / UHDM_EVAL_METRICS_FILENAME_TEMPLATE.format(split=args.split))
+    metrics["clean_folders"] = [str(folder) for folder in clean_folders]
+    metrics["moire_folders"] = [str(folder) for folder in moire_folders]
+    save_metrics_json(metrics=metrics, path=output_dir / TEST_METRICS_FILENAME)
     plot_confusion_matrix(
         labels=stats["labels"],
         probabilities=stats["probabilities"],
-        output_path=args.output_dir / UHDM_EVAL_CONFUSION_MATRIX_FILENAME_TEMPLATE.format(split=args.split),
+        output_path=output_dir / CONFUSION_MATRIX_FILENAME,
         threshold=args.threshold,
     )
     print(classification_report_text(labels=stats["labels"], probabilities=stats["probabilities"], threshold=args.threshold))
     print(
-        "uhdm {} | accuracy {:.4f} | precision {:.4f} | recall {:.4f} | F1 {:.4f} | ROC-AUC {:.4f}".format(
-            args.split,
+        "evaluate | accuracy {:.4f} | precision {:.4f} | recall {:.4f} | F1 {:.4f} | ROC-AUC {:.4f}".format(
             metrics["accuracy"],
             metrics["precision"],
             metrics["recall"],
@@ -122,7 +132,7 @@ def main() -> None:
         ),
         flush=True,
     )
-    print(f"outputs written to {args.output_dir}", flush=True)
+    print(f"outputs written to {output_dir}", flush=True)
 
 
 if __name__ == "__main__":

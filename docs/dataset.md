@@ -109,7 +109,7 @@ flowchart TD
 | Script | Reads | Notes |
 |---|---|---|
 | `src/train_baseline.py` | the six config lists via `split_datasets()` | one run: trains on train, validates on val when configured (best-checkpoint selection by val F1), evaluates the checkpoint on the test split when configured |
-| `src/evaluate_uhdm.py` | a trained checkpoint and the UHDM folder layout | foreign-dataset evaluation; never touches the six lists |
+| `src/evaluate.py` | a trained checkpoint plus the two `*_IMAGE_FOLDERS_TEST` lists, or explicit `--clean-folders` / `--moire-folders` pairs | standalone checkpoint evaluation; defaults to the test split, ad hoc folder pairs (e.g. UHDM) for cross-dataset checks |
 | `src/preview_train_augmentation.py` | the two `*_IMAGE_FOLDERS_TRAIN` lists | per-class seeded scene picks for the augmentation gallery |
 | `src/generate_moire_samples.py` | `CLEAN_IMAGE_FOLDERS_TRAIN[0]` | offline synthesis consumes clean images only |
 | `tests/test_data_split.py` | all of the above | pins the guarantees below |

@@ -52,7 +52,8 @@ into a filename prefix so names stay unique and pair stems stay aligned):
 ## Usage
 
 Moiré-class pool: `datasets/UHDM/{train,test}/moire`; clean-class pool:
-`datasets/UHDM/{train,test}/gt` (wired into `src/config.py`).
+`datasets/UHDM/{train,test}/gt`. Consumed ad hoc by `src/evaluate.py` via
+`--clean-folders datasets/UHDM/test/gt --moire-folders datasets/UHDM/test/moire`.
 
 ## Caveats
 

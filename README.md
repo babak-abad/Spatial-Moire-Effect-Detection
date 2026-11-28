@@ -118,9 +118,13 @@ assignments — come from `src/config.py` (see [Dataset and splits](#dataset-and
 # into results/baseline_resnet18)
 python src/train_baseline.py
 
-# Cross-dataset check: evaluate the trained checkpoint on the
+# Re-evaluate the trained checkpoint on the config test folder lists
+# (test_metrics.json + confusion_matrix.png next to the checkpoint)
+python src/evaluate.py
+
+# Ad hoc / cross-dataset check on explicit folder pairs — e.g. the
 # foreign UHDM test split (writes results/uhdm_eval)
-python src/evaluate_uhdm.py
+python src/evaluate.py --clean-folders datasets/UHDM/test/gt --moire-folders datasets/UHDM/test/moire --output-dir results/uhdm_eval
 
 # Generate offline synthetic moiré samples from clean sources
 python src/generate_moire_samples.py
@@ -137,9 +141,11 @@ the test evaluation is skipped.
 Useful flags: `--epochs`, `--batch-size`, `--seed` (train — fixes the
 augmentation and DataLoader draws for reproducibility), `--moire-augment-prob`,
 `--group-augment`, `--threshold` (train — decision threshold of the test
-evaluation), `--split`, `--model-dir` (evaluate_uhdm — foreign-dataset
-evaluation of a trained checkpoint), `--sampling`, `--groups` (sample
-generation), `--num-scenes`, `--passes` (preview).
+evaluation), `--model-dir`, `--clean-folders`, `--moire-folders`,
+`--output-dir`, `--threshold` (evaluate — checkpoint evaluation on the
+config test folder lists or on explicit clean/moire folder pairs),
+`--sampling`, `--groups` (sample generation), `--num-scenes`, `--passes`
+(preview).
 
 ## Dataset and splits
 

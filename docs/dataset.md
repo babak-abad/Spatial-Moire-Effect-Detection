@@ -56,8 +56,12 @@ content or augmentation.
 
 ```text
 resolve the six folder lists (explicit args, else the config defaults)
-validate per class: every list non-empty; the train / val / test lists of
-    one class pairwise disjoint                       → ValueError otherwise
+validate: the train lists are non-empty         → ValueError otherwise
+validate: for val and test, both class lists are configured together —
+    both empty (split without a source, its stage is skipped) or both
+    non-empty                                   → ValueError otherwise
+validate per class: the train / val / test lists of one class pairwise
+    disjoint                                    → ValueError otherwise
 train = collect_class_samples(CLEAN_..._TRAIN, 0) + collect_class_samples(MOIRE_..._TRAIN, 1)
 val   = collect_class_samples(CLEAN_..._VAL,   0) + collect_class_samples(MOIRE_..._VAL,   1)
 test  = collect_class_samples(CLEAN_..._TEST,  0) + collect_class_samples(MOIRE_..._TEST,  1)
@@ -73,6 +77,12 @@ Key properties:
 
 - **Per-class independence** — the two classes are collected and assigned
   separately; nothing couples them.
+- **Optional validation / test stages** — leaving both class lists of the
+  val or test split empty removes that split's source: `train_baseline.py`
+  then trains without per-epoch validation (the checkpoint is the final
+  epoch) or skips the test evaluation. Exactly one non-empty list of a
+  split fails loudly, because a single-class split can be neither validated
+  nor evaluated.
 - **Determinism** — no shuffle, no seed, no sampling: the split is fully
   determined by the six lists, so repeated calls reproduce it exactly and
   training and evaluation always agree.
@@ -88,19 +98,18 @@ flowchart TD
     G --> H["train samples · 6000<br/>(3000 + 3000)"]
     G --> I["val samples · 808<br/>(423 + 385)"]
     G --> J["test samples · 320<br/>(160 + 160)"]
-    H --> L["train_baseline.py<br/>(train + val training)"]
-    J --> M["evaluate_baseline.py<br/>(test metrics)"]
+    H --> L["train_baseline.py<br/>(train + val + test in one run)"]
+    I --> L
+    J --> L
     style L fill:#1b5e20,stroke:#1b5e20,color:#ffffff
-    style M fill:#0d47a1,stroke:#0d47a1,color:#ffffff
 ```
-
 
 ## Consumers
 
 | Script | Reads | Notes |
 |---|---|---|
-| `src/train_baseline.py` | the six config lists via `split_datasets()` | trains on train, validates on val, holds out test |
-| `src/evaluate_baseline.py` | the six config lists via `split_datasets()` | evaluates on the same deterministic test split — no manifest, no seed |
+| `src/train_baseline.py` | the six config lists via `split_datasets()` | one run: trains on train, validates on val when configured (best-checkpoint selection by val F1), evaluates the checkpoint on the test split when configured |
+| `src/evaluate_uhdm.py` | a trained checkpoint and the UHDM folder layout | foreign-dataset evaluation; never touches the six lists |
 | `src/preview_train_augmentation.py` | the two `*_IMAGE_FOLDERS_TRAIN` lists | per-class seeded scene picks for the augmentation gallery |
 | `src/generate_moire_samples.py` | `CLEAN_IMAGE_FOLDERS_TRAIN[0]` | offline synthesis consumes clean images only |
 | `tests/test_data_split.py` | all of the above | pins the guarantees below |
@@ -115,6 +124,10 @@ flowchart TD
   another (e.g. from val to test). The change takes effect for every consumer
   on the next run; retrain so the checkpoint and the evaluated split stay
   aligned.
+- **Drop a stage** — empty both class lists of the val or test split (for
+  example `CLEAN_IMAGE_FOLDERS_VAL = []` and `MOIRE_IMAGE_FOLDERS_VAL = []`)
+  to train without validation or to skip the test evaluation; exactly one of
+  the two lists non-empty raises `ValueError`.
 - **Reproducibility** — the split needs no seed; `--seed` on
   `src/train_baseline.py` only fixes the augmentation and DataLoader draws.
 
@@ -124,12 +137,17 @@ flowchart TD
 
 - the combined pools are the ordered unions of the six lists, and no folder is
   listed twice within one class;
-- each class's train / val / test lists are non-empty and pairwise disjoint,
-  so a source folder never feeds two splits of one class;
-- each split's sample list equals its two folder lists' samples in (folder,
-  filename) order, with the clean samples followed by the moire samples;
-- the three splits cover every pooled sample exactly once, without
+- each class's train list is non-empty, the val / test class lists come in
+  pairs (both or neither), and the three lists of one class are pairwise
+  disjoint, so a source folder never feeds two splits of one class;
+- each configured split's sample list equals its two folder lists' samples in
+  (folder, filename) order, with the clean samples followed by the moire
+  samples;
+- the configured splits cover every pooled sample exactly once, without
   duplicates, and labels always follow the folder lists;
 - repeated `split_datasets()` calls reproduce the splits exactly;
-- empty lists, a folder listed in two splits of one class, missing folders
-  and folders without supported images raise `ValueError`.
+- an empty val / test list pair yields an empty split, so its stage is
+  skipped;
+- empty train lists, a single-class val / test list, a folder listed in two
+  splits of one class, missing folders and folders without supported images
+  raise `ValueError`.

@@ -28,13 +28,17 @@ SRC_ROOT: Path = REPO_ROOT / "src"
 # CLEAN_IMAGE_FOLDERS_{TRAIN,VAL,TEST} hold the moire-free (clean / gt)
 # images, MOIRE_IMAGE_FOLDERS_{TRAIN,VAL,TEST} the real moire images. The
 # split is the folder assignment alone — no fractions, units or sampling.
-# Each list must be non-empty and the train / val / test lists of one class
-# must be pairwise disjoint, so a source folder never feeds two splits
-# (split_datasets in baseline/data.py). There is no alignment contract across
-# classes — the clean and moire lists may differ in length and content; the
-# label of a sample comes from its list alone. Folders are scanned
-# non-recursively; a missing or empty folder raises ValueError when a list is
-# collected (collect_class_samples in baseline/data.py).
+# The train lists must be non-empty; the val and test lists are optional:
+# both class lists of one split empty means the split has no source, so
+# train_baseline.py trains without validation or skips the test evaluation
+# (exactly one non-empty list of a split raises ValueError). The train /
+# val / test lists of one class must be pairwise disjoint, so a source
+# folder never feeds two splits (split_datasets in baseline/data.py). There
+# is no alignment contract across classes — the clean and moire lists may
+# differ in length and content; the label of a sample comes from its list
+# alone. Folders are scanned non-recursively; a missing or empty folder
+# raises ValueError when a list is collected (collect_class_samples in
+# baseline/data.py).
 IMAGE_EXTENSIONS: tuple[str, ...] = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff")
 
 DEFAULT_OUTPUT_DIR: Path = REPO_ROOT / "results" / "baseline_resnet18"

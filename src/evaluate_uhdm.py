@@ -72,7 +72,10 @@ def main() -> None:
     model = build_resnet18_classifier(pretrained=False)
     checkpoint = load_model_checkpoint(model=model, checkpoint_path=checkpoint_path)
     model = model.to(device=device)
-    print(f"loaded checkpoint from epoch {checkpoint['epoch']} (val F1 = {checkpoint['val_f1']:.4f})", flush=True)
+    if checkpoint["val_f1"] is None:
+        print(f"loaded checkpoint from epoch {checkpoint['epoch']} (no validation — final training epoch)", flush=True)
+    else:
+        print(f"loaded checkpoint from epoch {checkpoint['epoch']} (val F1 = {checkpoint['val_f1']:.4f})", flush=True)
 
     clean_samples = collect_class_samples(folders=[UHDM_ROOT / args.split / "gt"], label=CLEAN_LABEL)
     moire_samples = collect_class_samples(folders=[UHDM_ROOT / args.split / "moire"], label=MOIRE_LABEL)

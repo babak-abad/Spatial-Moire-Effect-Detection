@@ -115,21 +115,24 @@ def plot_confusion_matrix(
 
 def plot_training_history(history: dict, output_path: Path) -> None:
     epochs = history["epoch"]
+    has_validation = bool(history.get("val_loss"))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure, (loss_axis, score_axis) = plt.subplots(nrows=1, ncols=2, figsize=TRAINING_CURVES_FIGSIZE)
     loss_axis.plot(epochs, history["train_loss"], marker="o", label="train loss")
-    loss_axis.plot(epochs, history["val_loss"], marker="s", label="val loss")
+    if has_validation:
+        loss_axis.plot(epochs, history["val_loss"], marker="s", label="val loss")
     loss_axis.set_xlabel(xlabel="epoch")
     loss_axis.set_ylabel(ylabel="BCE loss")
     loss_axis.set_title(label="loss")
     loss_axis.legend()
     loss_axis.grid(visible=True, alpha=PLOT_GRID_ALPHA)
     score_axis.plot(epochs, history["train_accuracy"], marker="o", label="train accuracy")
-    score_axis.plot(epochs, history["val_accuracy"], marker="s", label="val accuracy")
-    score_axis.plot(epochs, history["val_f1"], marker="^", label="val F1")
-    best_epoch = history.get("best_epoch")
-    if best_epoch is not None:
-        score_axis.axvline(x=best_epoch, color="gray", linestyle="--", alpha=0.7, label="best epoch")
+    if has_validation:
+        score_axis.plot(epochs, history["val_accuracy"], marker="s", label="val accuracy")
+        score_axis.plot(epochs, history["val_f1"], marker="^", label="val F1")
+        best_epoch = history.get("best_epoch")
+        if best_epoch is not None:
+            score_axis.axvline(x=best_epoch, color="gray", linestyle="--", alpha=0.7, label="best epoch")
     score_axis.set_xlabel(xlabel="epoch")
     score_axis.set_ylabel(ylabel="score")
     score_axis.set_ylim(bottom=SCORE_AXIS_YLIM[0], top=SCORE_AXIS_YLIM[1])

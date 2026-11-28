@@ -1,4 +1,12 @@
-"""Fine-tune an ImageNet-pretrained ResNet-18 as the deep-learning baseline for moire detection."""
+"""Fine-tune an ImageNet-pretrained ResNet-18 as the deep-learning baseline for moire detection.
+
+One run aggregates the whole baseline pipeline: training on the train split,
+per-epoch validation on the val split and, after training, evaluation of the
+best checkpoint on the held-out test split. The val and test folder lists in
+src/config.py decide the optional stages: with no validation source (both val
+lists empty) training runs without validation and the checkpoint is the final
+epoch; with no test source the test evaluation is skipped.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +18,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch import nn
 from torch.utils.data import DataLoader, Sampler
 
 SRC_ROOT = Path(__file__).resolve().parent
@@ -25,12 +34,24 @@ from spatial_moire.baseline.data import (  # noqa: E402
     moire_dataset,
     split_datasets,
 )
-from spatial_moire.baseline.engine import run_training  # noqa: E402
-from spatial_moire.baseline.metrics import plot_training_history  # noqa: E402
-from spatial_moire.baseline.model import build_resnet18_classifier  # noqa: E402
+from spatial_moire.baseline.engine import evaluate, run_training  # noqa: E402
+from spatial_moire.baseline.metrics import (  # noqa: E402
+    classification_report_text,
+    compute_binary_metrics,
+    plot_confusion_matrix,
+    plot_training_history,
+    save_metrics_json,
+)
+from spatial_moire.baseline.model import build_resnet18_classifier, load_model_checkpoint  # noqa: E402
 from config import (  # noqa: E402
+    BEST_MODEL_FILENAME,
+    CLASSIFICATION_THRESHOLD,
+    CONFUSION_MATRIX_FILENAME,
     DEFAULT_OUTPUT_DIR,
     DEFAULT_SEED,
+    EVAL_BATCH_SIZE,
+    EVAL_NUM_WORKERS,
+    EVAL_SHUFFLE,
     GROUP_AUGMENT_COUNT_RANGE,
     HISTORY_FILENAME,
     JSON_ENCODING,
@@ -39,6 +60,7 @@ from config import (  # noqa: E402
     MOIRE_AUGMENT_PROB,
     MOIRE_LABEL,
     PIN_MEMORY,
+    TEST_METRICS_FILENAME,
     TRAIN_BALANCED_BATCHES,
     TRAIN_BATCH_SIZE,
     TRAIN_EPOCHS,
@@ -65,7 +87,9 @@ def seed_everything(seed: int) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train the ResNet-18 moire detection baseline on the local LCDMoire subset.")
+    parser = argparse.ArgumentParser(
+        description="Train, validate and test-evaluate the ResNet-18 moire detection baseline on the local LCDMoire subset."
+    )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--epochs", type=int, default=TRAIN_EPOCHS)
     parser.add_argument("--batch-size", type=int, default=TRAIN_BATCH_SIZE)
@@ -88,6 +112,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--num-workers", type=int, default=TRAIN_NUM_WORKERS)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=CLASSIFICATION_THRESHOLD,
+        help="decision threshold applied to the moire probability in the test evaluation",
+    )
     parser.add_argument(
         "--moire-augment-prob",
         type=float,
@@ -134,8 +164,8 @@ class Moire_Detection_DataLoader(DataLoader):
 
     __init__ forwards every argument to DataLoader with the project defaults
     applied (pin_memory=PIN_MEMORY, batch_size and num_workers from config);
-    the two role factories reproduce exactly the loader setup
-    train_baseline.main used to build inline:
+    the three role factories reproduce exactly the loader setups the
+    pipeline stages need:
 
     for_training wires the train loop: a seeded torch.Generator for
     reproducible shuffling, an optional balanced_shuffle_sampler over the
@@ -145,8 +175,10 @@ class Moire_Detection_DataLoader(DataLoader):
     workers guarded by num_workers > 0. for_validation wires the val loop:
     sequential order (shuffle=False), num_workers scaled to
     max(VAL_NUM_WORKERS_MIN, num_workers // VAL_NUM_WORKERS_DIVISOR), and
-    VAL_PERSISTENT_WORKERS. Loaders only move (image, label) batches; labels
-    come from the dataset alone and never change here.
+    VAL_PERSISTENT_WORKERS. for_evaluation wires the test loop:
+    EVAL_SHUFFLE order and the config EVAL_* batch / worker defaults.
+    Loaders only move (image, label) batches; labels come from the dataset
+    alone and never change here.
     """
 
     def __init__(
@@ -213,6 +245,20 @@ class Moire_Detection_DataLoader(DataLoader):
             persistent_workers=VAL_PERSISTENT_WORKERS,
         )
 
+    @classmethod
+    def for_evaluation(
+        cls,
+        dataset: moire_dataset,
+        batch_size: int = EVAL_BATCH_SIZE,
+        num_workers: int = EVAL_NUM_WORKERS,
+    ) -> Moire_Detection_DataLoader:
+        return cls(
+            dataset=dataset,
+            batch_size=batch_size,
+            shuffle=EVAL_SHUFFLE,
+            num_workers=num_workers,
+        )
+
 
 def main() -> None:
     args = parse_args()
@@ -232,14 +278,20 @@ def main() -> None:
         f"train: {len(train_samples)} samples ({train_positives} moire / {len(train_samples) - train_positives} clean)",
         flush=True,
     )
-    print(
-        f"val: {len(val_samples)} samples ({val_positives} moire / {len(val_samples) - val_positives} clean)",
-        flush=True,
-    )
-    print(
-        f"test: {len(test_samples)} samples ({test_positives} moire / {len(test_samples) - test_positives} clean) held out by the split",
-        flush=True,
-    )
+    if val_samples:
+        print(
+            f"val: {len(val_samples)} samples ({val_positives} moire / {len(val_samples) - val_positives} clean)",
+            flush=True,
+        )
+    else:
+        print("val: no validation source folders configured — training without validation", flush=True)
+    if test_samples:
+        print(
+            f"test: {len(test_samples)} samples ({test_positives} moire / {len(test_samples) - test_positives} clean) held out by the split",
+            flush=True,
+        )
+    else:
+        print("test: no test source folders configured — test evaluation will be skipped", flush=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     train_type_names = list(MOIRE_TYPES) if args.moire_augment_types is None else sorted(args.moire_augment_types)
@@ -290,7 +342,6 @@ def main() -> None:
         train_set = balanced_moire_dataset(samples=train_samples, transform=build_train_transform())
     else:
         train_set = moire_dataset(samples=train_samples, transform=build_train_transform())
-    val_set = moire_dataset(samples=val_samples, transform=build_eval_transform())
     if args.balance_batches:
         print(
             f"balanced batches: every train batch of {args.batch_size} holds {args.batch_size // 2} clean + "
@@ -304,11 +355,14 @@ def main() -> None:
         seed=args.seed,
         balance_batches=args.balance_batches,
     )
-    val_loader = Moire_Detection_DataLoader.for_validation(
-        dataset=val_set,
-        batch_size=args.batch_size,
-        num_workers=args.num_workers,
-    )
+    val_loader: Moire_Detection_DataLoader | None = None
+    if val_samples:
+        val_set = moire_dataset(samples=val_samples, transform=build_eval_transform())
+        val_loader = Moire_Detection_DataLoader.for_validation(
+            dataset=val_set,
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+        )
 
     model = build_resnet18_classifier(pretrained=TRAIN_PRETRAINED).to(device=device)
     history = run_training(
@@ -326,7 +380,58 @@ def main() -> None:
     history_path = args.output_dir / HISTORY_FILENAME
     history_path.write_text(data=json.dumps(history, indent=JSON_INDENT), encoding=JSON_ENCODING)
     plot_training_history(history=history, output_path=args.output_dir / TRAINING_CURVES_FILENAME)
-    print(f"best epoch: {history['best_epoch']} | best val F1: {history['best_val_f1']:.4f}", flush=True)
+    if history["best_val_f1"] is None:
+        print(
+            f"final epoch: {history['best_epoch']} (no validation — the checkpoint is the final training epoch)",
+            flush=True,
+        )
+    else:
+        print(f"best epoch: {history['best_epoch']} | best val F1: {history['best_val_f1']:.4f}", flush=True)
+
+    if not test_samples:
+        print("test evaluation skipped: no test source folders configured", flush=True)
+        print(f"outputs written to {args.output_dir}", flush=True)
+        return
+
+    checkpoint_path = args.output_dir / BEST_MODEL_FILENAME
+    checkpoint = load_model_checkpoint(model=model, checkpoint_path=checkpoint_path)
+    if checkpoint["val_f1"] is None:
+        print(f"loaded checkpoint from epoch {checkpoint['epoch']} (no validation — final training epoch)", flush=True)
+    else:
+        print(f"loaded checkpoint from epoch {checkpoint['epoch']} (val F1 = {checkpoint['val_f1']:.4f})", flush=True)
+    test_set = moire_dataset(samples=test_samples, transform=build_eval_transform())
+    test_loader = Moire_Detection_DataLoader.for_evaluation(
+        dataset=test_set,
+        batch_size=EVAL_BATCH_SIZE,
+        num_workers=EVAL_NUM_WORKERS,
+    )
+    criterion = nn.BCEWithLogitsLoss()
+    test_stats = evaluate(model=model, loader=test_loader, criterion=criterion, device=device)
+    metrics = compute_binary_metrics(
+        labels=test_stats["labels"],
+        probabilities=test_stats["probabilities"],
+        threshold=args.threshold,
+    )
+    metrics["test_loss"] = test_stats["loss"]
+    metrics["checkpoint_epoch"] = int(checkpoint["epoch"])
+    save_metrics_json(metrics=metrics, path=args.output_dir / TEST_METRICS_FILENAME)
+    plot_confusion_matrix(
+        labels=test_stats["labels"],
+        probabilities=test_stats["probabilities"],
+        output_path=args.output_dir / CONFUSION_MATRIX_FILENAME,
+        threshold=args.threshold,
+    )
+    print(classification_report_text(labels=test_stats["labels"], probabilities=test_stats["probabilities"], threshold=args.threshold))
+    print(
+        "test | accuracy {:.4f} | precision {:.4f} | recall {:.4f} | F1 {:.4f} | ROC-AUC {:.4f}".format(
+            metrics["accuracy"],
+            metrics["precision"],
+            metrics["recall"],
+            metrics["f1"],
+            metrics.get("roc_auc", float("nan")),
+        ),
+        flush=True,
+    )
     print(f"outputs written to {args.output_dir}", flush=True)
 
 

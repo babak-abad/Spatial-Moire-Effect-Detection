@@ -72,11 +72,16 @@ def split_datasets(
 
     Each argument defaults to its config counterpart. A split's sample list is
     the clean list's samples followed by the moire list's samples, both in
-    (folder, filename) order. Validation: every list must be non-empty; no
-    folder may appear in two of a class's three lists, so a source folder
-    never feeds two splits; collect_class_samples raises for missing or empty
-    folders. There is no pairing between the classes and a sample's label
-    comes from its list alone.
+    (folder, filename) order. The train lists must be non-empty. The val and
+    test lists are optional: both class lists of one split empty means the
+    split has no source, so its sample list is empty and its stage (per-epoch
+    validation, test evaluation) is skipped by the consumers; exactly one
+    non-empty list of a split raises ValueError, because a single-class split
+    can be neither validated nor evaluated. No folder may appear in two of a
+    class's three lists, so a source folder never feeds two splits;
+    collect_class_samples raises for missing or empty folders. There is no
+    pairing between the classes and a sample's label comes from its list
+    alone.
     """
     clean_train = CLEAN_IMAGE_FOLDERS_TRAIN if clean_train_folders is None else clean_train_folders
     moire_train = MOIRE_IMAGE_FOLDERS_TRAIN if moire_train_folders is None else moire_train_folders
@@ -84,13 +89,23 @@ def split_datasets(
     moire_val = MOIRE_IMAGE_FOLDERS_VAL if moire_val_folders is None else moire_val_folders
     clean_test = CLEAN_IMAGE_FOLDERS_TEST if clean_test_folders is None else clean_test_folders
     moire_test = MOIRE_IMAGE_FOLDERS_TEST if moire_test_folders is None else moire_test_folders
+    for class_name, train_folders in (("clean", clean_train), ("moire", moire_train)):
+        if not train_folders:
+            raise ValueError(f"the {class_name} train image folder list must not be empty")
+    for split_name, clean_folders, moire_folders in (
+        ("validation", clean_val, moire_val),
+        ("test", clean_test, moire_test),
+    ):
+        if bool(clean_folders) != bool(moire_folders):
+            raise ValueError(
+                f"the {split_name} split needs both class folder lists configured together: "
+                f"{len(clean_folders)} clean and {len(moire_folders)} moire folders; "
+                "leave both lists empty to skip the stage"
+            )
     for class_name, lists in (
         ("clean", (clean_train, clean_val, clean_test)),
         ("moire", (moire_train, moire_val, moire_test)),
     ):
-        for split_name, folders in zip(("train", "val", "test"), lists, strict=True):
-            if not folders:
-                raise ValueError(f"the {class_name} {split_name} image folder list must not be empty")
         seen: set[Path] = set()
         for folders in lists:
             for folder in folders:

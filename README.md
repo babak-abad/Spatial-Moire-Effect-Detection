@@ -112,12 +112,11 @@ dataset source folder lists — including the per-class train / val / test
 assignments — come from `src/config.py` (see [Dataset and splits](#dataset-and-splits)).
 
 ```bash
-# Train the ResNet-18 baseline (writes best_model.pt, history.json,
-# training_curves.png into results/baseline_resnet18)
+# Train, validate and test-evaluate the ResNet-18 baseline in one run
+# (writes best_model.pt, history.json, training_curves.png and, when the
+# test folder lists hold a source, test_metrics.json + confusion_matrix.png
+# into results/baseline_resnet18)
 python src/train_baseline.py
-
-# Evaluate the held-out test split (the test folder lists from src/config.py)
-python src/evaluate_baseline.py
 
 # Cross-dataset check: evaluate the trained checkpoint on the
 # foreign UHDM test split (writes results/uhdm_eval)
@@ -130,12 +129,17 @@ python src/generate_moire_samples.py
 python src/preview_train_augmentation.py
 ```
 
+Per-epoch validation and the final test evaluation follow the val / test
+folder lists in `src/config.py`: with no validation source training runs
+without validation (the checkpoint is the final epoch); with no test source
+the test evaluation is skipped.
+
 Useful flags: `--epochs`, `--batch-size`, `--seed` (train — fixes the
 augmentation and DataLoader draws for reproducibility), `--moire-augment-prob`,
-`--group-augment` (train), `--threshold` (evaluate), `--split`, `--model-dir`
-(evaluate_uhdm — foreign-dataset evaluation of a trained checkpoint),
-`--sampling`, `--groups` (sample generation), `--num-scenes`, `--passes`
-(preview).
+`--group-augment`, `--threshold` (train — decision threshold of the test
+evaluation), `--split`, `--model-dir` (evaluate_uhdm — foreign-dataset
+evaluation of a trained checkpoint), `--sampling`, `--groups` (sample
+generation), `--num-scenes`, `--passes` (preview).
 
 ## Dataset and splits
 
@@ -148,8 +152,11 @@ pairing between them. Six explicit folder lists
 **6000 / 808 / 320 samples** — train 3000 clean + 3000 moire (exactly 50 / 50
 by construction, and 50 / 50 in every train batch via balanced batches), val
 423 clean + 385 moire, test 160 clean + 160 moire. The split is the folder
-assignment alone — deterministic, with no seed, manifest or fractions. Full
-details: [`docs/dataset.md`](docs/dataset.md).
+assignment alone — deterministic, with no seed, manifest or fractions — and
+the val / test lists are optional: `python src/train_baseline.py` runs
+training, per-epoch validation and the held-out test evaluation in one pass
+and skips the validation / evaluation stage when its source lists are empty.
+Full details: [`docs/dataset.md`](docs/dataset.md).
 
 ## Documentation
 

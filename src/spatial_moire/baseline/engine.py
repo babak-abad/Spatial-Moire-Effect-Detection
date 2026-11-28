@@ -97,7 +97,7 @@ def evaluate(
 def run_training(
     model: nn.Module,
     train_loader: DataLoader,
-    val_loader: DataLoader,
+    val_loader: DataLoader | None,
     device: torch.device,
     output_dir: Path,
     epochs: int = TRAIN_EPOCHS,
@@ -119,11 +119,16 @@ def run_training(
         "val_f1": [],
         "learning_rate": [],
     }
-    best_f1 = -1.0
+    best_f1: float | None = None
     best_epoch = 0
     checkpoint_path = output_dir / BEST_MODEL_FILENAME
     if progress:
-        print(f"\nStarting training for {epochs} epochs...", flush=True)
+        validation_note = (
+            "with per-epoch validation"
+            if val_loader is not None
+            else "without validation (no validation source folders configured)"
+        )
+        print(f"\nStarting training for {epochs} epochs {validation_note}...", flush=True)
     for epoch in range(1, epochs + 1):
         started = time.perf_counter()
         if progress:
@@ -139,42 +144,54 @@ def run_training(
             epochs=epochs,
             progress=progress,
         )
-        val_stats = evaluate(
-            model=model,
-            loader=val_loader,
-            criterion=criterion,
-            device=device,
-            progress_desc=val_header() if progress else None,
-            progress=progress,
-        )
-        val_metrics = compute_binary_metrics(labels=val_stats["labels"], probabilities=val_stats["probabilities"])
+        val_stats: dict | None = None
+        val_metrics: dict | None = None
+        if val_loader is not None:
+            val_stats = evaluate(
+                model=model,
+                loader=val_loader,
+                criterion=criterion,
+                device=device,
+                progress_desc=val_header() if progress else None,
+                progress=progress,
+            )
+            val_metrics = compute_binary_metrics(labels=val_stats["labels"], probabilities=val_stats["probabilities"])
         lr_used = optimizer.param_groups[0]["lr"]
         scheduler.step()
         elapsed = time.perf_counter() - started
         history["epoch"].append(epoch)
         history["train_loss"].append(train_stats["loss"])
         history["train_accuracy"].append(train_stats["accuracy"])
-        history["val_loss"].append(val_stats["loss"])
-        history["val_accuracy"].append(val_stats["accuracy"])
-        history["val_f1"].append(val_metrics["f1"])
         history["learning_rate"].append(lr_used)
         if progress:
-            print(
-                format_progress_row(
-                    values=(
-                        f"{val_stats['loss']:.4f}",
-                        f"{val_stats['accuracy']:.4f}",
-                        f"{val_metrics['f1']:.4f}",
-                        f"{lr_used:.2e}",
-                        f"{elapsed:.1f}s",
-                    )
-                ),
-                flush=True,
+            summary_values = (
+                (
+                    f"{val_stats['loss']:.4f}",
+                    f"{val_stats['accuracy']:.4f}",
+                    f"{val_metrics['f1']:.4f}",
+                    f"{lr_used:.2e}",
+                    f"{elapsed:.1f}s",
+                )
+                if val_stats is not None
+                else (
+                    f"{train_stats['loss']:.4f}",
+                    f"{train_stats['accuracy']:.4f}",
+                    f"{lr_used:.2e}",
+                    f"{elapsed:.1f}s",
+                )
             )
-        if val_metrics["f1"] > best_f1:
-            best_f1 = val_metrics["f1"]
+            print(format_progress_row(values=summary_values), flush=True)
+        if val_metrics is not None:
+            history["val_loss"].append(val_stats["loss"])
+            history["val_accuracy"].append(val_stats["accuracy"])
+            history["val_f1"].append(val_metrics["f1"])
+            if best_f1 is None or val_metrics["f1"] > best_f1:
+                best_f1 = val_metrics["f1"]
+                best_epoch = epoch
+                torch.save(obj={"epoch": epoch, "val_f1": best_f1, "model_state": model.state_dict()}, f=checkpoint_path)
+        else:
             best_epoch = epoch
-            torch.save(obj={"epoch": epoch, "val_f1": best_f1, "model_state": model.state_dict()}, f=checkpoint_path)
+            torch.save(obj={"epoch": epoch, "val_f1": None, "model_state": model.state_dict()}, f=checkpoint_path)
     history["best_val_f1"] = best_f1
     history["best_epoch"] = best_epoch
     return history

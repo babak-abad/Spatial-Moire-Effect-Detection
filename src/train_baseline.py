@@ -2,7 +2,12 @@
 
 One run aggregates the whole baseline pipeline: training on the train split,
 per-epoch validation on the val split and, after training, evaluation of the
-best checkpoint on the held-out test split. The val and test folder lists in
+best checkpoint on the held-out test split. The test stage additionally
+reports whole-image metrics under the patch-count criterion — an image counts
+as moire when more than PATCH_MOIRE_COUNT_THRESHOLD (config,
+--patch-count-threshold) of its grid patches are individually predicted
+moire; patch mode reuses the test patch pass, full-image mode runs one extra
+patch-grid pass of the best checkpoint. The val and test folder lists in
 src/config.py decide the optional stages: with no validation source (both val
 lists empty) training runs without validation and the checkpoint is the final
 epoch; with no test source the test evaluation is skipped.
@@ -47,6 +52,7 @@ from spatial_moire.baseline.metrics import (  # noqa: E402
     plot_confusion_matrix,
     plot_training_history,
     save_metrics_json,
+    whole_image_patch_count_metrics,
 )
 from spatial_moire.baseline.model import build_resnet18_classifier, load_model_checkpoint  # noqa: E402
 from spatial_moire.baseline.report import write_training_report  # noqa: E402
@@ -67,6 +73,7 @@ from config import (  # noqa: E402
     MOIRE_AUGMENT_PROB,
     MOIRE_LABEL,
     PATCH_BASE_SIZE,
+    PATCH_MOIRE_COUNT_THRESHOLD,
     PATCH_OUTPUT_DIR,
     PATCH_SIZE,
     PATCH_STRIDE,
@@ -145,6 +152,16 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=CLASSIFICATION_THRESHOLD,
         help="decision threshold applied to the moire probability in the test evaluation",
+    )
+    parser.add_argument(
+        "--patch-count-threshold",
+        type=int,
+        default=PATCH_MOIRE_COUNT_THRESHOLD,
+        help=(
+            "whole-image patch-count criterion: an image counts as moire when more than this many of its "
+            "grid patches are individually predicted moire (each patch at the --threshold probability); "
+            "patch mode reuses the test patch pass, full-image mode adds one patch-grid pass"
+        ),
     )
     parser.add_argument(
         "--moire-augment-prob",
@@ -487,9 +504,13 @@ def main() -> None:
         criterion = nn.BCEWithLogitsLoss()
         test_stats = evaluate(model=model, loader=test_loader, criterion=criterion, device=device)
         patch_test_accuracy: float | None = None
+        patch_stats: dict | None = None
+        patch_image_index: np.ndarray | None = None
         if args.patches:
             patch_test_accuracy = test_stats["accuracy"]
-            test_stats = aggregate_group_predictions(stats=test_stats, image_index=test_set.image_index)
+            patch_stats = test_stats
+            patch_image_index = test_set.image_index
+            test_stats = aggregate_group_predictions(stats=test_stats, image_index=patch_image_index)
         metrics = compute_binary_metrics(
             labels=test_stats["labels"],
             probabilities=test_stats["probabilities"],
@@ -500,6 +521,33 @@ def main() -> None:
         if args.patches:
             metrics["patch_accuracy"] = patch_test_accuracy
             metrics["num_test_patches"] = int(test_stats["num_patches"])
+        if patch_stats is None:
+            patch_count_set = patch_moire_dataset(samples=test_samples, transform=build_patch_eval_transform())
+            print(
+                f"patch-count pass: {len(patch_count_set)} patches over {len(test_samples)} test images "
+                f"({PATCH_SIZE}x{PATCH_SIZE} every {PATCH_STRIDE}px over the {PATCH_BASE_SIZE}x{PATCH_BASE_SIZE} base image)",
+                flush=True,
+            )
+            patch_count_loader = Moire_Detection_DataLoader.for_evaluation(
+                dataset=patch_count_set,
+                batch_size=EVAL_BATCH_SIZE,
+                num_workers=EVAL_NUM_WORKERS,
+            )
+            patch_stats = evaluate(
+                model=model,
+                loader=patch_count_loader,
+                criterion=criterion,
+                device=device,
+                progress_desc="patch-count criterion",
+            )
+            patch_image_index = patch_count_set.image_index
+        count_stats, patch_count_metrics = whole_image_patch_count_metrics(
+            stats=patch_stats,
+            image_index=patch_image_index,
+            count_threshold=args.patch_count_threshold,
+            probability_threshold=args.threshold,
+        )
+        metrics.update(patch_count_metrics)
         save_metrics_json(metrics=metrics, path=args.output_dir / TEST_METRICS_FILENAME)
         plot_confusion_matrix(
             labels=test_stats["labels"],
@@ -524,6 +572,26 @@ def main() -> None:
                 f"patch accuracy {patch_test_accuracy:.4f} | per-image decisions averaged from patch probabilities",
                 flush=True,
             )
+        print(
+            classification_report_text(
+                labels=count_stats["labels"],
+                probabilities=count_stats["probabilities"],
+                threshold=args.patch_count_threshold,
+                strict=True,
+            )
+        )
+        print(
+            "test | patch-count criterion | image is moire when more than {} of {} patches are moire | "
+            "accuracy {:.4f} | precision {:.4f} | recall {:.4f} | F1 {:.4f}".format(
+                args.patch_count_threshold,
+                metrics["patch_count_patches_per_image"],
+                metrics["patch_count_accuracy"],
+                metrics["patch_count_precision"],
+                metrics["patch_count_recall"],
+                metrics["patch_count_f1"],
+            ),
+            flush=True,
+        )
         test_metrics = metrics
     else:
         print("test evaluation skipped: no test source folders configured", flush=True)
@@ -540,6 +608,7 @@ def main() -> None:
         ("train samples", len(train_samples)),
         ("val samples", len(val_samples) if val_samples else "none — trained without validation"),
         ("test samples", len(test_samples) if test_samples else "none — test evaluation skipped"),
+        ("patch-count criterion", f"image is moire when more than {args.patch_count_threshold} patches are moire"),
     ]
     if args.patches:
         run_settings += [
@@ -566,6 +635,17 @@ def main() -> None:
         )
     else:
         notes.append("full-image mode: validation / test metrics are computed per image directly")
+    notes.append(
+        "whole-image patch-count criterion: the test evaluation additionally judges every image by its "
+        f"moire patch count — an image counts as moire when more than {args.patch_count_threshold} of its "
+        f"grid patches are individually predicted moire (per-patch probability at {args.threshold:g}); the "
+        "patch_count_* test metrics hold that criterion's accuracy / precision / recall / F1 over whole images"
+        + (
+            " (reusing the test patch pass)"
+            if args.patches
+            else " (computed with one extra patch-grid pass of the best checkpoint over the test images)"
+        )
+    )
     write_training_report(
         output_path=args.output_dir / TRAINING_REPORT_FILENAME,
         history=history,

@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Analysis: the slow patch-count criterion pass</title>
+<style>
+body{font-family:system-ui,"Segoe UI",sans-serif;margin:24px auto;max-width:980px;padding:0 16px;color:#1b1b1b;background:#fafafa;line-height:1.45}
+h1{font-size:22px;margin-bottom:2px}h2{font-size:17px;border-bottom:2px solid #2e7d32;padding-bottom:4px;margin-top:26px}
+h3{font-size:14.5px;margin-bottom:4px}
+code{font-family:Consolas,monospace;background:#f0f0f0;padding:1px 4px;font-size:12.5px}
+pre{font-family:Consolas,monospace;background:#f0f0f0;padding:8px 10px;overflow-x:auto;font-size:12.5px}
+table{border-collapse:collapse;font-size:13px;margin:8px 0}th,td{border:1px solid #ccc;padding:4px 8px;text-align:left}th{background:#eee}
+.box{border:1px solid #bbb;border-radius:6px;padding:10px 12px;margin:8px 0;background:#fff}
+.node{border:1.5px solid #2e7d32;border-radius:6px;padding:6px 10px;background:#e8f5e9;font-size:12.5px;margin:4px 0}
+.hot{border-color:#c62828;background:#fdecea}
+.arrow{color:#555;text-align:center;font-size:14px;margin:2px 0}
+.ok{color:#1b5e20;font-weight:600}.no{color:#c62828;font-weight:600}.meta{color:#555;font-size:12.5px}
+ul{margin:6px 0}li{margin:3px 0}
+</style>
+</head>
+<body>
+<h1>Analysis: why the "patch-count criterion" pass takes ~1 hour</h1>
+<p class="meta">Spatial-Moire-Effect-Detection &middot; 2026-11-28 &middot; static code analysis only (machine busy: no code was executed, no source file was changed; this report is the only file written)</p>
+
+<h2>1. Symptom and the exact code path</h2>
+<pre>patch-count criterion:  11%|&#9618;▏        | 144/1266 [08:06&lt;48:12,  2.58s/it]</pre>
+<p>That bar is produced by exactly one call site: <code>evaluate(progress_desc="patch-count criterion")</code> in
+<code>src/train_baseline.py</code> lines 536-542, guarded by <code>if patch_stats is None:</code> (line 524). The guard reveals the run's mode:</p>
+<ul>
+<li>with <code>--patches</code>, <code>patch_stats = test_stats</code> is assigned at lines 509-513, so the test patch pass is <b>reused</b> and this extra pass never runs;</li>
+<li>without <code>--patches</code> (the default), <code>patch_stats</code> stays <code>None</code> and the script starts a <b>second, full extra evaluation pass</b> that slices every test image into its patch grid.</li>
+</ul>
+<p>So the observed run was <code>python .\src\train_baseline.py</code> in the <b>default full-image mode</b>: the checkpoint trained is the
+full-image classifier, and this pass is the post-training step that additionally judges whole images by counting how many of their
+81 grid patches the classifier calls moire (<code>whole_image_patch_count_metrics</code>, lines 544-549).
+<code>src/evaluate.py</code> lines 178-199 contain the identical block with the identical bar text, so everything below applies to it too.</p>
+
+<h2>2. The arithmetic (what the 1266 iterations actually are)</h2>
+<table>
+<tr><th>quantity</th><th>value</th><th>source</th></tr>
+<tr><td>test split</td><td>1,000 images (500 moire + 500 gt), JPEG, center-cropped 3840&times;2160, ~6 MB each</td><td><code>config.py</code> test folders &#8594; <code>datasets/UHDM/test/{moire,gt}</code>; <code>datasets/UHDM/README.md</code> (500 test pairs, 4K, 5.94 GiB archive)</td></tr>
+<tr><td>patches per image</td><td>(1024&minus;224)//96 + 1 = 9 per axis &#8594; 9&times;9 = <b>81</b></td><td><code>config.py:521-523</code> (PATCH_SIZE 224 / PATCH_STRIDE 96 / PATCH_BASE_SIZE 1024); <code>data.py:154-156</code></td></tr>
+<tr><td>total patches</td><td>1,000 &times; 81 = <b>81,000</b></td><td><code>build_patch_entries</code> (<code>data.py:159-203</code>), no file headers opened</td></tr>
+<tr><td>batches</td><td>ceil(81,000 / 64) = <b>1,266</b> &mdash; exactly the bar total</td><td><code>EVAL_BATCH_SIZE = 64</code> (<code>config.py:306</code>)</td></tr>
+<tr><td>observed rate</td><td>2.58 s/it smoothed (486 s / 144 it = 3.38 s/it average) &#8594; ~55-71 min total</td><td>the pasted bar</td></tr>
+<tr><td>per patch</td><td>~40 ms wall; with 4 workers &#8594; <b>~160 ms of worker CPU per patch</b></td><td><code>EVAL_NUM_WORKERS = 4</code> (<code>config.py:307</code>)</td></tr>
+<tr><td>model compute per batch</td><td>ResNet-18 &#8776; 1.8 GFLOPs per 224&sup2; patch &#8594; ~117 GFLOPs per 64-batch &#8594; tens of ms on GPU &#8594; <b>&le; ~2% of one iteration</b></td><td><code>model.py</code> (plain ResNet-18)</td></tr>
+</table>
+<p>The loop is ~98% data loading. <b>2.58 s per iteration is not the model being slow &mdash; it is 64 full 4K JPEG decodes plus megapixel
+resizes per iteration, spread over only 4 CPU workers, while the GPU idles.</b></p>
+<h2>3. Execution flow of one iteration</h2>
+<div class="box">
+<div class="node">test_samples: 1,000 {path,label} dicts (UHDM test: 500 moire + 500 gt)</div>
+<div class="arrow">&#8595;</div>
+<div class="node">build_patch_entries (data.py:159-203): 81 {path,label,left,top} entries per image, in image order &#8594; patch_moire_dataset with 81,000 items (headers never opened; construction is instant)</div>
+<div class="arrow">&#8595;</div>
+<div class="node">Moire_Detection_DataLoader.for_evaluation (train_baseline.py:531-535): batch_size 64, num_workers 4, shuffle False, pin_memory True</div>
+<div class="arrow">&#8595;</div>
+<div class="node hot">per patch __getitem__ (data.py:273-278) &#8594; load_patch_image (data.py:206-220): Image.open + decode the 3840&times;2160 JPEG (~6 MB, ~100+ ms in Pillow) &#8594; resize to 1024&times;1024 bilinear (~40-80 ms) &#8594; crop one 224&times;224 window &#8594; ToTensor + Normalize. Runs 81,000 times.</div>
+<div class="arrow">&#8595;</div>
+<div class="node">pin memory &#8594; H2D copy &#8594; ResNet-18 forward on 64&times;3&times;224&times;224 (~tens of ms) &#8594; sigmoid (engine.py:59-94, evaluate loop)</div>
+<div class="arrow">&#8595;</div>
+<div class="node">numpy aggregation: per-image moire patch counts + metrics (metrics.py:210-307) &mdash; milliseconds over 81,000 floats</div>
+</div>
+<p class="meta">Timing figures are estimates from the observed 2.58 s/it and known decode costs, not measurements (nothing was executed for this report, per request).</p>
+
+<h2>4. Root causes, ranked</h2>
+
+<h3>RC1 (dominant): every patch re-decodes and re-resizes the entire source image &mdash; 81&times; redundant work</h3>
+<p><code>patch_moire_dataset.__getitem__</code> (<code>data.py:273-278</code>) calls <code>load_patch_image</code>
+(<code>data.py:206-220</code>) once <b>per patch entry</b>. Each call does:</p>
+<pre>image = Image.open(path).convert(mode="RGB")          # full 3840x2160 JPEG decode, ~6 MB file
+image = image.resize((1024, 1024), BILINEAR)           # megapixel downscale, the expensive part
+patch = image.crop((left, top, left+224, top+224))     # keep 224x224, discard the other ~95%</pre>
+<p>The decode+resize result is <b>identical for all 81 patches of an image</b>, yet it is recomputed 81 times, and each call
+consumes only one 224&times;224 window of it. For this single pass that is:</p>
+<ul>
+<li><b>81,000 full 4K JPEG decodes + 81,000 megapixel bilinear resizes</b> where 1,000 would suffice &mdash; an 81&times; amplification;</li>
+<li>~490 GB of disk traffic in the worst case (81,000 reads &times; ~6 MB) when the OS file cache cannot hold the ~6 GB test set &mdash; and with RAM full (RC3), it cannot, so most of the 81 reads of each file really hit the disk;</li>
+<li>a per-item worker cost of ~160 ms, which matches the observed numbers exactly: 4 workers &times; 2.58 s / 64 patches &#8776; 161 ms &mdash; i.e. a Pillow decode (~100 ms) + resize (~40-80 ms) + crop/ToTensor/Normalize (~2-4 ms) per item.</li>
+</ul>
+
+<h3>RC2: only 4 eval workers, and the CLI knob cannot reach them</h3>
+<p><code>EVAL_NUM_WORKERS = 4</code> (<code>config.py:307</code>) is <b>hardcoded</b> at both test loader constructions
+(<code>train_baseline.py:499-503</code> and <code>531-535</code>). The <code>--num-workers</code> CLI flag only feeds
+<code>for_training</code>/<code>for_validation</code>, so <code>--num-workers 16</code> changes nothing for this pass.
+Pillow decode+resize is single-threaded per process, so the pass has exactly 4 CPU cores of decode throughput.</p>
+
+<h3>RC3: 12 idle persistent workers hold the RAM through the whole test stage</h3>
+<p><code>for_training</code> wires <code>persistent_workers=True</code> with 8 workers (<code>config.py:274,283</code>) and
+<code>for_validation</code> 4 persistent workers (<code>config.py:275-277</code>, <code>train_baseline.py:280-292</code>).
+<code>train_loader</code>/<code>val_loader</code> stay referenced in <code>main()</code> until the script ends, so during the
+patch-count pass there are <b>12 idle + 4 active worker processes plus the main process &#8776; 17 resident Python/torch
+processes</b> (Windows spawn: each is a full interpreter with torch/PIL/numpy imported, several hundred MB each). That is very
+likely the "RAM is full". Consequences: paging pressure, and no room for the file cache &mdash; which turns RC1's 81 re-reads of
+each 4K file into real disk reads. Each new eval loader also pays a Windows spawn tax (4 fresh workers re-import torch and each
+receive a pickled copy of the 81,000-entry dataset, tens of seconds per loader).</p>
+
+<h3>RC4: in full-image mode the pass is, by design, an extra full walk</h3>
+<p>The primary whole-image test pass right before it (16 batches, lines 499-505) already decoded each of the 1,000 files once
+(resize 256, ~1-2 min). The patch-count pass then re-reads each file 81 more times &mdash; <b>each 4K test file is read 82
+times per test stage</b>. In <code>--patches</code> mode this duplication disappears (the patch pass is shared), which is why
+this bar only exists in the default mode.</p>
+
+<h3>Ruled out (checked, not the cause)</h3>
+<ul>
+<li><code>whole_image_patch_count_metrics</code> / <code>aggregate_group_patch_counts</code> (<code>metrics.py:210-307</code>): numpy over 81,000 floats &mdash; milliseconds.</li>
+<li><code>build_patch_entries</code> opens no image headers when <code>base_size</code> is given (<code>data.py:186-188</code>) &mdash; dataset construction is instant.</li>
+<li>tqdm, <code>loss.item()</code>, per-batch <code>.cpu()</code> sync, pin-memory copies: at most a few ms per 2.58 s iteration.</li>
+<li><code>evaluate</code> lacks autocast (training uses fp16, evaluation does not): a few ms per batch at most.</li>
+<li>model forward: ~1-2% of an iteration (see &sect;2).</li>
+<li>validation never hits this cost &mdash; it is capped at <code>VAL_PATCHES_PER_IMAGE = 4</code> (<code>config.py:524</code>).</li>
+</ul>
+
+<h2>5. Improvements, ranked by impact / effort</h2>
+
+<h3>Fix 1 &mdash; decode each source image once, crop its 81 patches from the cached base (kills RC1; est. ~15-20&times; faster pass, bit-identical results)</h3>
+<p>Keep a tiny per-worker cache of the decoded+resized 1024&times;1024 base image in <code>patch_moire_dataset</code>, keyed by
+<code>path</code>. Because <code>EVAL_SHUFFLE=False</code>, entries of one image are consecutive, and PyTorch DataLoader
+assigns <b>whole batches</b> of consecutive indices to workers round-robin, a worker's consecutive fetches almost always target
+the same source image &mdash; a 2-entry cache already hits ~64/64 (a 64-batch spans at most 2 source images since 64 &lt; 81).</p>
+<pre>class patch_moire_dataset(moire_dataset):
+    def __init__(self, samples, transform=None, base_size=PATCH_BASE_SIZE, patch_size=PATCH_SIZE):
+        ...unchanged init...
+        self._base_cache: dict[str, Image.Image] = {}   # per worker process (Windows spawn)
+
+    def __getitem__(self, index):
+        sample = self.samples[index]
+        base = self._cached_base(path=sample["path"])
+        left, top = int(sample["left"]), int(sample["top"])
+        patch = base.crop(box=(left, top, left + self.patch_size, top + self.patch_size))
+        if self.transform is not None:
+            patch = self.transform(patch)
+        return patch, int(sample["label"])
+
+    def _cached_base(self, path):
+        base = self._base_cache.get(path)
+        if base is None:
+            base = Image.open(path).convert(mode=IMAGE_COLOR_MODE)
+            if self.base_size is not None and base.size != (self.base_size, self.base_size):
+                base = base.resize(size=(self.base_size, self.base_size), resample=Image.Resampling.BILINEAR)
+            if len(self._base_cache) &gt;= 2:
+                self._base_cache.clear()
+            self._base_cache[path] = base
+        return base</pre>
+<ul>
+<li><b>Results are bit-identical</b> to today: same decode, same resize call, same crop &mdash; only the repetition is removed, so every reported metric stays exactly the same.</li>
+<li>Memory cost: two 1024&times;1024&times;3 uint8 images &#8776; 6 MB per worker. Do <b>not</b> cache all 1,000 bases as float tensors (~12.6 GB).</li>
+<li>Windows-safe: workers are spawned, so the dataset (and its cache) is re-instantiated per process &mdash; no locking needed.</li>
+<li>It also speeds the <code>--patches</code> test pass, <code>src/evaluate.py</code>, and validation patches, since they share the same dataset class (the capped 4-patch val path barely changes).</li>
+<li>Estimated new pass time: ~1,000 decodes (~40 s across 4 workers) + 81,000 cheap crop/transform steps (~1-1.5 min across 4 workers) + GPU &mdash; <b>~3-6 min instead of ~55-70 min</b>.</li>
+</ul>
+
+<h3>Fix 2 &mdash; release the train/val loaders before the test stage (kills RC3; frees several GB; two lines)</h3>
+<p>In <code>train_baseline.py</code>, after the history writing / plotting (around line 473) and before the test stage:</p>
+<pre>train_loader = None
+val_loader = None
+gc.collect()   # joins the 12 persistent worker processes</pre>
+<ul>
+<li>Persistent workers are owned by the loader objects; dropping the references lets Python shut the 12 idle processes down before the GPU/test stage &mdash; this directly addresses "RAM is full" and leaves room for the file cache and the 4 eval workers.</li>
+<li>Keep <code>train_set</code>/<code>val_set</code> &mdash; <code>run_settings</code> still uses <code>len(train_set)</code> later; only the loaders own worker processes.</li>
+<li>Also drop <code>train_loader</code>/<code>val_loader</code> references from <code>run_training</code>'s call frame if it holds any (it currently receives the loader objects as arguments; Python keeps them alive via the frame's locals only while it runs, and the test stage runs after it returns &mdash; only <code>main()</code>'s references matter).</li>
+</ul>
+
+<h3>Fix 3 &mdash; make the eval knobs reachable (kills RC2; small but free)</h3>
+<ul>
+<li>Pass the worker count into both <code>for_evaluation</code> calls (<code>train_baseline.py:499-503</code>, <code>531-535</code>) instead of the hardcoded <code>EVAL_NUM_WORKERS</code>: <code>num_workers=args.num_workers</code> (or add a dedicated <code>--eval-num-workers</code>). With Fix 1 in place this matters much less, but it makes the knob honest.</li>
+<li>The patch-count batch size can safely go 64 &#8594; 256 for patch datasets: 224&sup2; inputs are tiny, GPU memory is not a constraint, and the iteration count drops 1,266 &#8594; 317 (less per-batch overhead: pinning, H2D, Python loop, tqdm).</li>
+<li><b>Keep <code>EVAL_SHUFFLE=False</code></b> &mdash; the per-image aggregations (<code>aggregate_group_predictions</code>, <code>aggregate_group_patch_counts</code>) rely on fetch order matching <code>dataset.image_index</code>; batch size does not change that order, shuffling would.</li>
+</ul>
+
+<h3>Fix 4 &mdash; avoid the extra pass entirely: choose the mode (zero code change, different experiment)</h3>
+<p>If the patch-count criterion is the metric you actually care about, <code>--patches</code> mode never runs this second pass
+(<code>train_baseline.py:509-513</code> reuses the test patch pass), and <code>src/evaluate.py --patches</code> evaluates an
+existing checkpoint the same shared way. Caveats: patch mode is a <b>different decision rule</b> (per-image mean patch
+probability instead of the whole-image logit), not a free speedup of the current experiment. Note the full-image checkpoint
+judging 224&sup2; grid crops is already an input-distribution mismatch (it was trained on 256&#8594;224 center crops) &mdash; a
+modeling note, unrelated to the slowness.</p>
+
+<h3>Fix 5 &mdash; amortize decodes across runs (pre-materialized bases; optional)</h3>
+<p>A one-off preprocessing step can write each test image's resized 1024&times;1024 base as PNG (bit-exact) into a cache folder;
+subsequent passes decode ~1-2 MB files instead of ~6 MB 4K JPEGs. Mainly valuable for repeated <code>src/evaluate.py</code>
+runs; with Fix 1 the remaining per-pass decode cost is only ~1,000 files (~40 s), so Fix 5 is mostly redundant afterwards.
+Avoid JPEG for the cache to stay bit-exact.</p>
+
+<h3>Fix 6 &mdash; faster decoders (only if still decode-bound after Fix 1; changes pixels)</h3>
+<ul>
+<li><code>Image.open(path).draft("RGB", (1024, 1024))</code> before load: JPEG DCT-domain downscaling at decode time, several&times; faster, but not bit-identical to the current pipeline.</li>
+<li><code>cv2.imread</code> + <code>cv2.resize</code> (INTER_AREA, multithreaded) or torchvision GPU JPEG decode (nvJPEG): faster, different resampling kernels.</li>
+<li>All of these shift pixel values slightly &#8594; reported metrics drift a little. Re-validate before adopting.</li>
+</ul>
+
+<h3>Fix 7 &mdash; micro-gains (a few % at best)</h3>
+<ul>
+<li>Wrap the forward in <code>torch.autocast</code> inside <code>evaluate</code> for CUDA (training already uses fp16).</li>
+<li><code>torch.inference_mode()</code> instead of <code>no_grad</code>; raise <code>prefetch_factor</code> once decodes are cached.</li>
+</ul>
+
+<h3>Estimated impact (estimates only &mdash; nothing was measured for this report)</h3>
+<table>
+<tr><th>variant</th><th>decode+resize ops in the pass</th><th>est. pass wall time</th></tr>
+<tr><td>current</td><td>81,000 &times; (4K decode + MP resize)</td><td>~55-70 min <span class="no">(observed)</span></td></tr>
+<tr><td>Fix 1</td><td>1,000 &times; (decode + resize) + 81,000 cheap crops</td><td>~3-6 min</td></tr>
+<tr><td>Fix 1 + 2</td><td>same, plus freed RAM (file cache, no paging)</td><td>~3-5 min</td></tr>
+<tr><td>Fix 1 + 2 + 3</td><td>same, fewer iterations / more workers if free cores exist</td><td>~2-4 min</td></tr>
+<tr><td>Fix 4</td><td>pass disappears (cost merged into the shared test patch pass, itself Fix-1-able)</td><td>n/a</td></tr>
+</table>
+<p class="meta">The structural endgame, if more is ever needed: a group dataset whose item is <i>all 81 patches of one image</i>
+(one decode, one (81,3,224,224) tensor, flattened after collate) plus a flatten-aware <code>evaluate</code>. That touches the
+dataset/collate/aggregation contracts and <code>tests/test_patches.py</code>, so it is a redesign, not a fix.</p>
+
+<h2>6. What NOT to do</h2>
+<ul>
+<li><span class="no">Do not set <code>EVAL_SHUFFLE=True</code></span> to improve cache locality &mdash; it breaks the
+<code>image_index</code> alignment contract of <code>aggregate_group_predictions</code> / <code>aggregate_group_patch_counts</code>
+(<code>metrics.py:162-255</code>; asserted by <code>tests/test_patches.py</code>).</li>
+<li><span class="no">Do not raise worker counts before Fix 2</span> on a RAM-full machine &mdash; each DataLoader worker on Windows
+spawn is a full Python+torch process; more workers can make paging worse, not better.</li>
+<li><span class="no">Do not cache all decoded images in RAM as tensors</span> &mdash; 1,000 float32 1024&sup2; bases &#8776; 12.6 GB.
+Cache the uint8 base per worker (Fix 1) or on disk (Fix 5).</li>
+<li><span class="no">Do not swap resampling kernels silently</span> (cv2 INTER_AREA, JPEG <code>draft</code>, GPU decode) &mdash;
+pixel values change and the reported metrics drift; treat as an approximation and re-validate.</li>
+</ul>
+
+<h2>7. The same pattern lives elsewhere</h2>
+<ul>
+<li><b><code>src/evaluate.py</code> lines 178-199</b>: the identical extra pass with the identical bar text &mdash; Fix 1 fixes both automatically (shared dataset class).</li>
+<li><b><code>--patches</code> mode</b>: the shared test patch pass and every training epoch walk patches the same per-patch way
+&mdash; <code>config.py:519-520</code> documents 486,000 train patches per epoch over 6,000 images, i.e. the same 81&times;
+decode amplification per epoch. Under the shuffled balanced sampler consecutive fetches hit random images, so the size-2 cache
+helps less there; the structural answer for training is the group fetch (one item = all patches of an image).</li>
+<li><b>Why it only got this bad now</b>: the test split points at UHDM (4K JPEGs, ~6 MB each, downloaded 2026-11-27). The 81&times;
+amplification always existed &mdash; on UHDM's 4K files each redundant decode is simply ~81 times heavier than it was on smaller test images.</li>
+</ul>
+
+<h2>8. How to confirm (when the machine is free)</h2>
+<ul>
+<li><b>During the pass today</b>: GPU utilization near 0% (Task Manager / <code>nvidia-smi</code>) while 4 python workers sit near
+100% CPU on one core each &mdash; that is the data-bound signature. Task Manager should also show ~17 python processes (12 idle
+persistent + 4 eval + main).</li>
+<li><b>Mode confirmation from the console</b>: the line <code>patch-count pass: 81000 patches over 1000 test images
+(224x224 every 96px over the 1024x1024 base image)</code> (<code>train_baseline.py:526-530</code>) prints right before the bar
+and only in full-image mode &mdash; it matches the 1,266-batch bar.</li>
+<li><b>After Fix 1/2</b>: the pass's s/it should drop roughly 10-20&times;; the patch-count metrics in
+<code>test_metrics.json</code> must be <b>bit-identical</b> to a pre-change run, since only repeated identical work was removed;
+python process count during the patch pass should fall to ~5-6.</li>
+<li><b>Regression safety</b>: <code>tests/test_patches.py</code> covers <code>patch_grid_positions</code>,
+<code>build_patch_entries</code>, <code>patch_moire_dataset</code> fetch and the aggregation functions &mdash; run it after
+touching <code>data.py</code>.</li>
+</ul>
+
+<p class="meta">Method: read-only analysis of <code>src/train_baseline.py</code>, <code>src/config.py</code>,
+<code>src/spatial_moire/baseline/{data,engine,metrics,model,progress}.py</code>, <code>src/evaluate.py</code> and
+<code>datasets/UHDM/README.md</code>. No code was executed (per request: machine busy), and no repository source file was
+modified &mdash; this report is the only file written. All timings marked as estimates are inferred from the observed
+2.58 s/it and the 1,266-batch total, not measured.</p>
+
+
+
+
+</body>
+</html>

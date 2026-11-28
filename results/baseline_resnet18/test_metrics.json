@@ -1,31 +1,56 @@
 {
   "threshold": 0.5,
-  "num_samples": 764,
-  "accuracy": 0.9777486910994765,
-  "precision": 0.9859154929577465,
-  "recall": 0.9668508287292817,
-  "f1": 0.9762900976290098,
+  "num_samples": 1000,
+  "accuracy": 0.653,
+  "precision": 0.7802197802197802,
+  "recall": 0.426,
+  "f1": 0.5510996119016818,
   "confusion_matrix": {
     "rows": "actual (clean, moire)",
     "columns": "predicted (clean, moire)",
     "matrix": [
       [
-        397,
-        5
+        440,
+        60
       ],
       [
-        12,
-        350
+        287,
+        213
       ]
     ]
   },
   "counts": {
-    "tn": 397,
-    "fp": 5,
-    "fn": 12,
-    "tp": 350
+    "tn": 440,
+    "fp": 60,
+    "fn": 287,
+    "tp": 213
   },
-  "roc_auc": 0.9980690470300431,
-  "test_loss": 0.05949726592839564,
-  "checkpoint_epoch": 9
+  "roc_auc": 0.729196,
+  "test_loss": 0.9269078121185302,
+  "checkpoint_epoch": 1,
+  "patch_count_threshold": 20,
+  "patch_count_probability_threshold": 0.5,
+  "patch_count_accuracy": 0.709,
+  "patch_count_precision": 0.6682769726247987,
+  "patch_count_recall": 0.83,
+  "patch_count_f1": 0.7404103479036575,
+  "patch_count_confusion_matrix": {
+    "rows": "actual (clean, moire)",
+    "columns": "predicted (clean, moire)",
+    "matrix": [
+      [
+        294,
+        206
+      ],
+      [
+        85,
+        415
+      ]
+    ]
+  },
+  "patch_count_num_images": 1000,
+  "patch_count_num_patches": 81000,
+  "patch_count_patches_per_image": 81,
+  "patch_count_mean_moire_patches_clean": 22.194,
+  "patch_count_mean_moire_patches_moire": 50.586
 }

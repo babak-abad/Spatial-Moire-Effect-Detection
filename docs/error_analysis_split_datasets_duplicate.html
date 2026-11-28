@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Error analysis — split_datasets ValueError: duplicate clean train folder</title>
+<style>
+body { font-family: system-ui, 'Segoe UI', sans-serif; margin: 24px auto; max-width: 1080px; padding: 0 16px; color: #1b1b1b; background: #fafafa; line-height: 1.5; }
+h1 { font-size: 20px; margin-bottom: 4px; }
+h2 { font-size: 15px; margin: 28px 0 8px; border-bottom: 2px solid #2e7d32; padding-bottom: 4px; }
+table { border-collapse: collapse; font-size: 12px; margin: 8px 0; }
+th, td { border: 1px solid #ccc; padding: 3px 8px; text-align: left; }
+th { background: #eeeeee; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+p.meta { font-size: 12px; color: #555; margin-bottom: 12px; }
+p.note { font-size: 12px; color: #777; }
+ul { font-size: 12px; color: #333; margin: 8px 0; padding-left: 22px; }
+li { margin: 3px 0; }
+footer { font-size: 12px; color: #555; margin-top: 36px; border-top: 1px solid #ccc; padding-top: 10px; }
+code { background: #eeeeee; padding: 1px 5px; border-radius: 3px; font-size: 11px; word-break: break-all; }
+pre { background: #ffffff; border: 1px solid #ddd; padding: 10px 12px; overflow-x: auto; font-size: 11px; line-height: 1.45; font-family: Consolas, 'Cascadia Mono', monospace; margin: 8px 0; white-space: pre; }
+pre.traceback { border-left: 4px solid #c62828; }
+pre.diff { border-left: 4px solid #1565c0; }
+pre.diagram { border-left: 4px solid #2e7d32; }
+div.box-error { border: 1px solid #c62828; background: #fdecea; padding: 8px 12px; font-size: 12px; margin: 12px 0; border-radius: 3px; }
+div.box-ok { border: 1px solid #2e7d32; background: #e8f5e9; padding: 8px 12px; font-size: 12px; margin: 12px 0; border-radius: 3px; }
+</style>
+</head>
+<body>
+<h1>Error analysis — <code>split_datasets()</code> ValueError: duplicate clean train folder</h1>
+<p class="meta">generated 2026-11-28 · Spatial-Moire-Effect-Detection · analysis-only report — the fix was deliberately not applied; no source file was modified</p>
+
+<h2>1 · Observed failure</h2>
+<p>Running <code>python .\src\train_baseline.py</code> aborts right after the device banner, before any dataset is built:</p>
+<pre class="traceback">device: cuda
+gpu: NVIDIA GeForce RTX 3060 Laptop GPU
+Traceback (most recent call last):
+  File "D:\projects\Spatial-Moire-Effect-Detection\src\train_baseline.py", line 584, in &lt;module&gt;
+    main()
+  File "D:\projects\Spatial-Moire-Effect-Detection\src\train_baseline.py", line 311, in main
+    train_samples, val_samples, test_samples = split_datasets()
+                                               ^^^^^^^^^^^^^^^^
+  File "D:\projects\Spatial-Moire-Effect-Detection\src\spatial_moire\baseline\data.py", line 116, in split_datasets
+    raise ValueError(
+ValueError: clean image folder D:\projects\Spatial-Moire-Effect-Detection\datasets\LCDMoire\my_dataset_final\train\gt is listed for more than one split; a source folder may feed at most one split</pre>
+
+<h2>2 · Root cause (TL;DR)</h2>
+<div class="box-error"><strong>The folder <code>D:\projects\Spatial-Moire-Effect-Detection\datasets\LCDMoire\my_dataset_final\train\gt</code> is listed twice inside <code>CLEAN_IMAGE_FOLDERS_TRAIN</code> in <code>src/config.py</code></strong> — as the first entry (line 48) and again as the last entry (line 106). The disjointness guard in <code>split_datasets()</code> detects the repetition and aborts before a single image is opened.</div>
+<p>Line 48 was committed with <code>9eafbcfc</code> ("Add clean and moire image source folders to dataset pools #7", 2026-11-27). Line 106 belongs to the <strong>uncommitted</strong> restructure of the split lists made on 2026-11-28 18:35 (<code>git status</code> shows <code>M src/config.py</code>, 13 insertions / 10 deletions) — see section 5.</p>
+<h2>3 · The duplicate entries</h2>
+<table>
+<tr><th>#</th><th>position in list</th><th>location</th><th>introduced by</th><th>state</th></tr>
+<tr><td class="num">1</td><td>first entry</td><td><code>src/config.py</code> line 48</td><td>commit <code>9eafbcfc</code> (2026-11-27 17:00)</td><td>committed</td></tr>
+<tr><td class="num">2</td><td>last entry — 59th of 59</td><td><code>src/config.py</code> line 106</td><td>local edit (2026-11-28 18:35)</td><td><strong>uncommitted — the bug</strong></td></tr>
+</table>
+<pre>src/config.py — CLEAN_IMAGE_FOLDERS_TRAIN (59 entries, abridged)
+
+ 47  CLEAN_IMAGE_FOLDERS_TRAIN: list[Path] = [
+ 48      Path(r"D:\projects\Spatial-Moire-Effect-Detection\datasets\LCDMoire\my_dataset_final\train\gt"),  ← occurrence 1
+ 49      Path(r"D:\projects\Div\...\Photos_downloaded_by_AirDroid_2\1 dollor"),      ┐
+ ...     (57 AirDroid clean folders in total)                                      │ 58 unique
+105      Path(r"D:\projects\Div\...\Photos_downloaded_by_AirDroid_2\tv RC"),         ┘ folders
+106      Path(r"D:\projects\Spatial-Moire-Effect-Detection\datasets\LCDMoire\my_dataset_final\train\gt"),  ← occurrence 2 (duplicate)
+107  ]</pre>
+
+<h2>4 · The guard that raised the error</h2>
+<p>Before collecting any samples, <code>split_datasets()</code> validates that the train / val / test folder lists of each class are pairwise disjoint — <code>src/spatial_moire/baseline/data.py</code>, lines 108-120 (arrows added as annotation):</p>
+<pre>for class_name, lists in (
+    ("clean", (clean_train, clean_val, clean_test)),
+    ("moire", (moire_train, moire_val, moire_test)),
+):
+    seen: set[Path] = set()
+    for folders in lists:                       # train, then val, then test
+        for folder in folders:
+            if folder in seen:                  # ← fires on the 2nd occurrence of train\gt
+                raise ValueError(               # data.py:116 — the error you saw
+                    f"{class_name} image folder {folder} is listed for more than one split; "
+                    "a source folder may feed at most one split"
+                )
+            seen.add(folder)</pre>
+<p class="note">A single <code>seen</code> set spans all three lists of a class, so the guard fires for a folder repeated anywhere — across two different splits <em>or twice within the same list</em>. Your case is the second kind (twice in train); the message wording "more than one split" does not distinguish the two.</p>
+<h2>5 · How the duplicate was introduced (uncommitted restructure)</h2>
+<p>The working tree rewrites the six split lists: the AirDroid folders move from the old validation pool into <em>train</em>, LCDMoire <code>test\gt</code> / <code>test\moire</code> become the validation sources, and the test split is repointed from LCDMoire test to UHDM. Abridged diff of the clean side (<code>git diff -- src/config.py</code>):</p>
+<pre class="diff"> CLEAN_IMAGE_FOLDERS_TRAIN: list[Path] = [
+     Path(r"D:\...\my_dataset_final\train\gt"),     # kept as context — NOT removed
+-]
+-
+-# All flat AirDroid clean folders form the validation pool.
+-CLEAN_IMAGE_FOLDERS_VAL: list[Path] = [
+     Path(r"D:\...\AirDroid_2\1 dollor"),           # old VAL body merges into TRAIN
+     ...                                           # (57 AirDroid clean folders)
+     Path(r"D:\...\AirDroid_2\tv RC"),
++    Path(r"D:\...\my_dataset_final\train\gt"),     # re-added to close TRAIN   ← duplicate born
++]
++
++# All flat AirDroid clean folders form the validation pool.
++CLEAN_IMAGE_FOLDERS_VAL: list[Path] = [
+     Path(r"D:\...\AirDroid_2\tv_RC_1"),            # 6 folders stay as VAL
+     ...   u1 watch, vforce watch, vhdl book, wallet_1, wallet_2   ...
++    Path(r"D:\...\my_dataset_final\test\gt"),      # LCDMoire test becomes VAL
+ ]
+ CLEAN_IMAGE_FOLDERS_TEST: list[Path] = [
+-    Path(r"D:\...\my_dataset_final\test\gt"),      # old test source
++    Path(r"D:\...\UHDM\test\gt")                   # new test source
+ ]</pre>
+<p>The moire side of the same edit was done as a <em>move</em>: the original head entry <code>my_dataset_final\train\moire</code> was removed and re-added at the end of the merged train list — the folder ends up listed once. The clean side kept its head entry <em>and</em> re-added it — listed twice. That one-line asymmetry is exactly why this single guard fires and nothing else does.</p>
+
+<h2>6 · Error path through the code</h2>
+<pre class="diagram">python .\src\train_baseline.py
+        │
+        ▼
+main()                                    train_baseline.py:292
+        │   device = cuda (RTX 3060 Laptop), argument validation
+        ▼
+split_datasets()                          baseline/data.py:66
+        │   defaults → the six folder lists from src/config.py
+        ▼
+CLEAN_IMAGE_FOLDERS_TRAIN — 59 entries, 58 unique
+        ├─ config.py:48    ...\LCDMoire\my_dataset_final\train\gt   occurrence 1 (committed 9eafbcfc)
+        └─ config.py:106   ...\LCDMoire\my_dataset_final\train\gt   occurrence 2 (uncommitted edit)
+        │
+        ▼
+disjointness guard                        baseline/data.py:108-120
+        │   seen = set() over clean_train + clean_val + clean_test
+        │   folder already in seen?  ── yes ──►  raise ValueError (data.py:116)
+        ▼                                                        ✗ run aborted
+   (the moire lists are never even reached; no image file is ever opened)</pre>
+<h2>7 · Verification evidence</h2>
+<p>Read-only checks run with the project venv (<code>.venv\Scripts\python.exe</code>), importing <code>src/config.py</code> and counting duplicates across each class's three lists:</p>
+<pre>clean duplicates: {'D:\projects\Spatial-Moire-Effect-Detection\datasets\LCDMoire\my_dataset_final\train\gt': 2}
+moire duplicates: {}
+list sizes clean train/val/test: [59, 7, 1]
+list sizes moire train/val/test: [99, 5, 1]
+missing clean train folders: []
+missing moire train folders: []</pre>
+<table>
+<tr><th>source folder</th><th>role</th><th class="num">images</th><th>exists</th></tr>
+<tr><td><code>datasets\LCDMoire\my_dataset_final\train\gt</code></td><td>clean train (listed twice)</td><td class="num">3000</td><td>yes</td></tr>
+<tr><td><code>datasets\LCDMoire\my_dataset_final\train\moire</code></td><td>moire train</td><td class="num">3000</td><td>yes</td></tr>
+<tr><td><code>datasets\LCDMoire\my_dataset_final\test\gt</code></td><td>clean val</td><td class="num">160</td><td>yes</td></tr>
+<tr><td><code>datasets\LCDMoire\my_dataset_final\test\moire</code></td><td>moire val</td><td class="num">160</td><td>yes</td></tr>
+<tr><td><code>datasets\UHDM\test\gt</code></td><td>clean test</td><td class="num">500</td><td>yes</td></tr>
+<tr><td><code>datasets\UHDM\test\moire</code></td><td>moire test</td><td class="num">500</td><td>yes</td></tr>
+<tr><td>6 AirDroid folders (tv_RC_1 6, u1 watch 22, vforce watch 9, vhdl book 5, wallet_1 5, wallet_2 6)</td><td>clean val</td><td class="num">53</td><td>all yes</td></tr>
+<tr><td>4 AirDroid folders (flat watch 6-8: 4 each, flat watch 9: 3)</td><td>moire val</td><td class="num">15</td><td>all yes</td></tr>
+</table>
+<p class="note">git evidence: <code>git status --short</code> → <code>M src/config.py</code> · <code>git blame</code> → line 48 from commit <code>9eafbcfc</code> (2026-11-27 17:00), line 106 "Not Committed Yet" (2026-11-28 18:35).</p>
+
+<h2>8 · Why the guard exists at all</h2>
+<ul>
+<li><strong>Same-list duplicate (your case):</strong> every image of the folder would enter <code>train_samples</code> twice — the 3000 clean LCDMoire images would count as 6000 training samples, double-weighting them against the AirDroid pool and skewing the class balance that the balanced sampling of <code>data.py</code> then oversamples.</li>
+<li><strong>Cross-split duplicate (the message's literal wording):</strong> a folder feeding both train and val/test would leak training data into evaluation — validation / test metrics would be optimistically biased.</li>
+<li>The contract is explicit in the config header (src/config.py lines 37-38): "The train / val / test lists of one class must be pairwise disjoint, so a source folder never feeds two splits."</li>
+</ul>
+
+<h2>9 · Intended split design (after the uncommitted restructure)</h2>
+<table>
+<tr><th>split</th><th>clean sources</th><th>moire sources</th></tr>
+<tr><td>train</td><td>58 unique folders — 57 AirDroid + <code>my_dataset_final\train\gt</code> (3000 images); currently 59 entries because of the duplicate</td><td>99 folders — 98 AirDroid flat + <code>my_dataset_final\train\moire</code> (3000 images)</td></tr>
+<tr><td>validation</td><td>7 folders — 6 AirDroid (53 images) + <code>my_dataset_final\test\gt</code> (160 images)</td><td>5 folders — 4 AirDroid flat watch 6-9 (15 images) + <code>my_dataset_final\test\moire</code> (160 images)</td></tr>
+<tr><td>test</td><td><code>UHDM\test\gt</code> (500 images)</td><td><code>UHDM\test\moire</code> (500 images)</td></tr>
+</table>
+<p class="note">UHDM takes over the held-out test role; LCDMoire's own test split is reused as validation.</p>
+<h2>10 · Recommended fix — deliberately not applied</h2>
+<div class="box-ok"><strong>Delete the last entry of <code>CLEAN_IMAGE_FOLDERS_TRAIN</code> — <code>src/config.py</code> line 106 — and keep the first entry (line 48).</strong> One line removed; nothing else changes.</div>
+<ul>
+<li>Keep line 48, not line 106: <code>DEFAULT_SOURCE_DIR = CLEAN_IMAGE_FOLDERS_TRAIN[0]</code> (config.py line 247) — the <em>first</em> train entry is the default source folder of <code>generate_moire_samples.py</code> and the first clean folder of the augmentation preview. Deleting line 48 instead would silently change that default; deleting line 106 leaves it untouched.</li>
+<li>The moire lists need no change — the same restructure already moved <code>train\moire</code> correctly (removed at the head, re-added at the tail, so it is listed once).</li>
+<li>Deduplicating inside <code>split_datasets()</code> would also "work", but the design keeps the config lists as the single explicit source of truth — the correction belongs in <code>config.py</code>, not in the loader.</li>
+<li><strong>Nothing was fixed for this report:</strong> <code>src/config.py</code> and <code>src/spatial_moire/baseline/data.py</code> are exactly as they were.</li>
+</ul>
+
+<h2>11 · What to expect once the duplicate is removed</h2>
+<ul>
+<li><code>split_datasets()</code> passes: clean train = 58 unique folders, moire train = 99. The val and test lists are already disjoint and every one of their folders exists (section 7), so no follow-up "configured image folder does not exist" / "holds no supported images" error is expected from the split stage.</li>
+<li><code>train_baseline.py</code> prints its <code>train: N samples (M moire / K clean)</code> / <code>val:</code> / <code>test:</code> banners and proceeds to dataset building and training on cuda.</li>
+</ul>
+
+<footer>written 2026-11-28 · analysis-only artifact of the split_datasets failure investigation · self-contained HTML with no external resources, styled after src/spatial_moire/baseline/report.py · safe to delete or regenerate</footer>
+</body>
+</html>

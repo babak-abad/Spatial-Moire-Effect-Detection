@@ -45,11 +45,6 @@ DEFAULT_OUTPUT_DIR: Path = REPO_ROOT / "results" / "baseline_resnet18"
 SAMPLES_OUTPUT_DIR: Path = REPO_ROOT / "outputs"
 
 CLEAN_IMAGE_FOLDERS_TRAIN: list[Path] = [
-    Path(r"D:\projects\Spatial-Moire-Effect-Detection\datasets\LCDMoire\my_dataset_final\train\gt"),
-]
-
-# All flat AirDroid clean folders form the validation pool.
-CLEAN_IMAGE_FOLDERS_VAL: list[Path] = [
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\1 dollor"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\20dollar"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\9v battery"),
@@ -107,23 +102,25 @@ CLEAN_IMAGE_FOLDERS_VAL: list[Path] = [
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\teapot lid"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\tv control"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\tv RC"),
+    Path(r"D:\projects\Spatial-Moire-Effect-Detection\datasets\LCDMoire\my_dataset_final\train\gt"),
+]
+
+# All flat AirDroid clean folders form the validation pool.
+CLEAN_IMAGE_FOLDERS_VAL: list[Path] = [
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\tv_RC_1"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\u1 watch"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\vforce watch"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\vhdl book"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\wallet_1"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\wallet_2"),
-]
-
-CLEAN_IMAGE_FOLDERS_TEST: list[Path] = [
     Path(r"D:\projects\Spatial-Moire-Effect-Detection\datasets\LCDMoire\my_dataset_final\test\gt"),
 ]
 
-MOIRE_IMAGE_FOLDERS_TRAIN: list[Path] = [
-    REPO_ROOT / "datasets" / "LCDMoire" / "my_dataset_final" / "train" / "moire",
+CLEAN_IMAGE_FOLDERS_TEST: list[Path] = [
+    Path(r"D:\projects\Spatial-Moire-Effect-Detection\datasets\UHDM\test\gt")
 ]
 
-MOIRE_IMAGE_FOLDERS_VAL: list[Path] = [
+MOIRE_IMAGE_FOLDERS_TRAIN: list[Path] = [
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\flat 1 d"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\flat 1 dollar"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\flat 120 w 2"),
@@ -222,14 +219,19 @@ MOIRE_IMAGE_FOLDERS_VAL: list[Path] = [
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\flat watch 20"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\flat watch 4"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\flat watch 5"),
+    REPO_ROOT / "datasets" / "LCDMoire" / "my_dataset_final" / "train" / "moire",
+]
+
+MOIRE_IMAGE_FOLDERS_VAL: list[Path] = [
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\flat watch 6"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\flat watch 7"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\flat watch 8"),
     Path(r"D:\projects\Div\ai-existence-check\data\datasets\Photos_downloaded_by_AirDroid_2\flat watch 9"),
+    REPO_ROOT / "datasets" / "LCDMoire" / "my_dataset_final" / "test" / "moire"
 ]
 
 MOIRE_IMAGE_FOLDERS_TEST: list[Path] = [
-    REPO_ROOT / "datasets" / "LCDMoire" / "my_dataset_final" / "test" / "moire",
+    Path(r"D:\projects\Spatial-Moire-Effect-Detection\datasets\UHDM\test\moire")
 ]
 
 # Combined per-class pools (train + val + test, in that order) for consumers
@@ -276,8 +278,8 @@ VAL_NUM_WORKERS_DIVISOR: int = 2
 
 # --- Training defaults ------------------------------------------------------------------------
 DEFAULT_SEED: int = 42
-TRAIN_EPOCHS: int = 10
-TRAIN_BATCH_SIZE: int = 32
+TRAIN_EPOCHS: int = 1
+TRAIN_BATCH_SIZE: int = 128
 TRAIN_NUM_WORKERS: int = 8
 TRAIN_PRETRAINED: bool = True
 LEARNING_RATE: float = 1e-4
@@ -523,5 +525,13 @@ PATCH_BASE_SIZE: int = 1024
 # (deterministic, no augmentation); 0 disables the cap. Training always uses
 # the full per-image grid.
 VAL_PATCHES_PER_IMAGE: int = 4
+# Whole-image patch-count criterion: an image counts as moire when MORE THAN
+# PATCH_MOIRE_COUNT_THRESHOLD of its per-image grid patches are individually
+# predicted moire (each patch at the CLASSIFICATION_THRESHOLD probability
+# midline) — with the defaults "more than 20 of the 81 patches" of the
+# 1024x1024 base image. The post-training test evaluation in
+# train_baseline.py / evaluate.py reports whole-image accuracy / precision /
+# recall / F1 under this rule; --patch-count-threshold overrides it per run.
+PATCH_MOIRE_COUNT_THRESHOLD: int = 20
 PATCH_OUTPUT_DIR: Path = REPO_ROOT / "results" / "baseline_resnet18_patches"
 TRAINING_REPORT_FILENAME: str = "training_report.html"

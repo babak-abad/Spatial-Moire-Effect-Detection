@@ -17,6 +17,7 @@ REPORT_CSS: str = (
     "padding: 0 16px; color: #1b1b1b; background: #fafafa; line-height: 1.5; }\n"
     "h1 { font-size: 20px; margin-bottom: 4px; }\n"
     "h2 { font-size: 15px; margin: 28px 0 8px; border-bottom: 2px solid #2e7d32; padding-bottom: 4px; }\n"
+    "h3 { font-size: 13px; margin: 14px 0 4px; }\n"
     "table { border-collapse: collapse; font-size: 12px; margin: 8px 0; }\n"
     "th, td { border: 1px solid #ccc; padding: 3px 8px; text-align: left; }\n"
     "th { background: #eeeeee; }\n"
@@ -57,6 +58,17 @@ TEST_METRIC_LABELS: tuple[tuple[str, str], ...] = (
     ("num_patches", "patches evaluated"),
     ("num_images", "images evaluated"),
     ("patch_accuracy", "patch-level accuracy"),
+    ("patch_count_threshold", "patch-count threshold (image is moire when more than N patches are moire)"),
+    ("patch_count_probability_threshold", "patch-count per-patch probability threshold"),
+    ("patch_count_accuracy", "patch-count accuracy (whole image)"),
+    ("patch_count_precision", "patch-count precision (whole image)"),
+    ("patch_count_recall", "patch-count recall (whole image)"),
+    ("patch_count_f1", "patch-count F1 (whole image)"),
+    ("patch_count_num_images", "patch-count images evaluated"),
+    ("patch_count_num_patches", "patch-count patches evaluated"),
+    ("patch_count_patches_per_image", "patch-count patches per image"),
+    ("patch_count_mean_moire_patches_clean", "mean moire patches per clean image"),
+    ("patch_count_mean_moire_patches_moire", "mean moire patches per moire image"),
 )
 
 
@@ -101,7 +113,7 @@ def _history_rows(history: dict) -> list[list[str]]:
 
 def _metrics_rows(test_metrics: dict) -> list[list[str]]:
     rows: list[list[str]] = []
-    handled = {key for key, _label in TEST_METRIC_LABELS} | {"confusion_matrix", "counts"}
+    handled = {key for key, _label in TEST_METRIC_LABELS} | {"confusion_matrix", "counts", "patch_count_confusion_matrix"}
     for key, label in TEST_METRIC_LABELS:
         if key in test_metrics:
             rows.append([f"<td>{escape(label)}</td>", _format_cell(value=test_metrics[key])])
@@ -112,8 +124,7 @@ def _metrics_rows(test_metrics: dict) -> list[list[str]]:
     return rows
 
 
-def _confusion_matrix_html(test_metrics: dict) -> str:
-    confusion = test_metrics.get("confusion_matrix")
+def _confusion_matrix_html(confusion: Any) -> str:
     if not isinstance(confusion, dict) or not confusion.get("matrix"):
         return ""
     matrix = confusion["matrix"]
@@ -152,8 +163,10 @@ def write_training_report(
     """Write the self-contained HTML report of one train_baseline.py run.
 
     Sections: run settings, the per-epoch history table, the best checkpoint,
-    the held-out test metrics with the confusion matrix (when the test stage
-    ran) and the run's PNG artifacts embedded as base64 data URIs, so the
+    the held-out test metrics with the probability-threshold confusion
+    matrix plus the whole-image patch-count criterion rows and confusion
+    matrix when test_metrics carries them (when the test stage ran) and the
+    run's PNG artifacts embedded as base64 data URIs, so the
     single file renders offline with no external resources. history is
     run_training's return dict (best_val_f1 / best_epoch included),
     test_metrics the compute_binary_metrics output plus the extra keys
@@ -190,9 +203,18 @@ def write_training_report(
     if test_metrics:
         sections.append("<h2>Held-out test evaluation</h2>")
         sections.append(_table_html(headers=["metric", "value"], rows=_metrics_rows(test_metrics=test_metrics)))
-        confusion_html = _confusion_matrix_html(test_metrics=test_metrics)
+        confusion_html = _confusion_matrix_html(confusion=test_metrics.get("confusion_matrix"))
         if confusion_html:
+            sections.append("<h3>Confusion matrix (probability threshold)</h3>")
             sections.append(confusion_html)
+        patch_count_confusion_html = _confusion_matrix_html(confusion=test_metrics.get("patch_count_confusion_matrix"))
+        if patch_count_confusion_html:
+            count_threshold = test_metrics.get("patch_count_threshold")
+            heading = "Confusion matrix (patch-count criterion)"
+            if count_threshold is not None:
+                heading += f" — image is moire when more than {count_threshold} patches are moire"
+            sections.append(f"<h3>{escape(heading)}</h3>")
+            sections.append(patch_count_confusion_html)
     else:
         sections.append('<p class="note">test evaluation skipped — no test source folders configured</p>')
     if images:

@@ -158,7 +158,11 @@ patch probabilities average into one decision (validation walks
 `VAL_PATCHES_PER_IMAGE` evenly spaced patches per image, the test evaluation
 the full grid). The reported loss stays the mean per-patch BCE and
 `patch_accuracy` in the test metrics keeps the raw patch-level accuracy of
-the same pass.
+the same pass. Patch fetches decode each source image to its base form once
+per DataLoader worker and crop the grid patches from a bounded FIFO cache of
+`PATCH_BASE_CACHE_SIZE` decoded bases (0 disables it) — pixel-identical to
+re-decoding per patch, but one decode per image instead of one per patch on
+the full-grid passes.
 
 Useful flags: `--epochs`, `--batch-size`, `--seed` (train — fixes the
 augmentation and DataLoader draws for reproducibility), `--patches` (train /

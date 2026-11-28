@@ -28,6 +28,7 @@ from config import (
     MOIRE_IMAGE_FOLDERS_TRAIN,
     MOIRE_IMAGE_FOLDERS_VAL,
     MOIRE_LABEL,
+    PATCH_BASE_CACHE_SIZE,
     PATCH_BASE_SIZE,
     PATCH_SIZE,
     PATCH_STRIDE,
@@ -203,6 +204,19 @@ def build_patch_entries(
     return entries, np.asarray(image_index, dtype=np.int64)
 
 
+def decode_base_image(path: str, base_size: int | None) -> Image.Image:
+    """Decode one image file and normalize it to its base form.
+
+    Same operations and order the per-patch path always used (convert, then
+    the optional bilinear base_size resize), so a base cached by
+    patch_moire_dataset is byte-for-byte what re-decoding would produce.
+    """
+    image = Image.open(path).convert(mode=IMAGE_COLOR_MODE)
+    if base_size is not None and image.size != (base_size, base_size):
+        image = image.resize(size=(base_size, base_size), resample=Image.Resampling.BILINEAR)
+    return image
+
+
 def load_patch_image(sample: dict[str, Any], patch_size: int, base_size: int | None) -> Image.Image:
     """Open one sample's image, normalize it and crop the patch its entry names.
 
@@ -212,9 +226,7 @@ def load_patch_image(sample: dict[str, Any], patch_size: int, base_size: int | N
     resolution. "left" / "top" come from the entry dict built by
     build_patch_entries.
     """
-    image = Image.open(sample["path"]).convert(mode=IMAGE_COLOR_MODE)
-    if base_size is not None and image.size != (base_size, base_size):
-        image = image.resize(size=(base_size, base_size), resample=Image.Resampling.BILINEAR)
+    image = decode_base_image(path=sample["path"], base_size=base_size)
     left = int(sample["left"])
     top = int(sample["top"])
     return image.crop(box=(left, top, left + patch_size, top + patch_size))
@@ -240,12 +252,16 @@ class patch_moire_dataset(moire_dataset):
 
     __init__ expands the samples via build_patch_entries — every image becomes
     its grid of "path" / "label" / "left" / "top" entries, optionally capped per
-    image — and __getitem__ returns one (patch, label) pair fetched through
-    load_patch_image (base_size resize + grid crop, fully deterministic: no
-    random crops, flips or moire synthesis). image_index aligns every entry
-    with its source sample, so per-patch probabilities can be averaged back
-    into per-image decisions (aggregate_group_predictions in
-    baseline/metrics.py).
+    image — and __getitem__ returns one (patch, label) pair (base_size resize +
+    grid crop, fully deterministic: no random crops, flips or moire
+    synthesis). image_index aligns every entry with its source sample, so
+    per-patch probabilities can be averaged back into per-image decisions
+    (aggregate_group_predictions in baseline/metrics.py).
+
+    Every fetch crops its patch from a bounded per-worker cache of decoded
+    base images (base_cache_size entries, FIFO; 0 disables the cache and
+    restores per-patch decoding) — pixel-identical to re-decoding the source
+    image per patch, but one decode per image instead of one per patch.
     """
 
     def __init__(
@@ -256,6 +272,7 @@ class patch_moire_dataset(moire_dataset):
         patch_stride: int = PATCH_STRIDE,
         patches_per_image: int | None = None,
         base_size: int | None = PATCH_BASE_SIZE,
+        base_cache_size: int = PATCH_BASE_CACHE_SIZE,
     ) -> None:
         entries, image_index = build_patch_entries(
             samples=samples,
@@ -269,10 +286,29 @@ class patch_moire_dataset(moire_dataset):
         self.patch_stride = patch_stride
         self.base_size = base_size
         self.image_index = image_index
+        self.base_cache_size = max(0, int(base_cache_size))
+        self._cache_order: list[str] = []
+        self._cache_bases: dict[str, Image.Image] = {}
+
+    def _cached_base(self, path: str) -> Image.Image:
+        """Return the decoded base image for path, filling the bounded cache on miss."""
+        base = self._cache_bases.get(path)
+        if base is None:
+            base = decode_base_image(path=path, base_size=self.base_size)
+            if self.base_cache_size:
+                self._cache_bases[path] = base
+                self._cache_order.append(path)
+                if len(self._cache_order) > self.base_cache_size:
+                    self._cache_bases.pop(self._cache_order.pop(0), None)
+        return base
 
     def __getitem__(self, index: int) -> tuple[Any, int]:
         sample = self.samples[index]
-        image = load_patch_image(sample=sample, patch_size=self.patch_size, base_size=self.base_size)
+        left = int(sample["left"])
+        top = int(sample["top"])
+        image = self._cached_base(path=sample["path"]).crop(
+            box=(left, top, left + self.patch_size, top + self.patch_size)
+        )
         if self.transform is not None:
             image = self.transform(image)
         return image, int(sample["label"])

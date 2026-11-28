@@ -521,6 +521,12 @@ DEFOCUS_IMAGE_BLUR_SIGMA_RANGE: tuple[float, float] = (0.3, 0.9)
 PATCH_SIZE: int = 224
 PATCH_STRIDE: int = 96
 PATCH_BASE_SIZE: int = 1024
+# Decoded base images kept per DataLoader worker by patch_moire_dataset's
+# bounded FIFO cache (one 1024x1024 uint8 RGB base is ~3 MiB; 0 disables the
+# cache and restores per-patch decoding). Keep it at or above
+# ceil(batch_size / patches_per_image) so every source image of one batch
+# stays cached on the full-grid evaluation passes.
+PATCH_BASE_CACHE_SIZE: int = 2
 # Cap on validation patches per val image: evenly spaced row-major grid picks
 # (deterministic, no augmentation); 0 disables the cap. Training always uses
 # the full per-image grid.

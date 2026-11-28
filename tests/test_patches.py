@@ -146,6 +146,47 @@ def check_patch_dataset_fetch() -> None:
     print("ok: patch dataset crops deterministic patch_size patches and keeps source labels")
 
 
+def check_patch_base_cache() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        paths = []
+        for name in ("a.png", "b.png", "c.png"):
+            image_path = Path(directory) / name
+            gradient_image(width=200, height=150).save(fp=image_path, format="PNG")
+            paths.append(str(image_path))
+        samples = [{"path": path, "label": index % 2} for index, path in enumerate(paths)]
+        cached = patch_moire_dataset(
+            samples=samples,
+            transform=None,
+            patch_size=32,
+            patch_stride=32,
+            base_size=64,
+        )
+        uncached = patch_moire_dataset(
+            samples=samples,
+            transform=None,
+            patch_size=32,
+            patch_stride=32,
+            base_size=64,
+            base_cache_size=0,
+        )
+        assert len(cached) == len(uncached), "the cache must not change the entry count"
+        for index in range(len(cached)):
+            cached_patch, cached_label = cached[index]
+            uncached_patch, uncached_label = uncached[index]
+            assert cached_patch.tobytes() == uncached_patch.tobytes(), (
+                "cached fetch must be pixel-identical to re-decoding"
+            )
+            assert cached_label == uncached_label, "labels must be unaffected by the cache"
+        assert len(cached._cache_bases) <= 2, "the cache must stay bounded at base_cache_size entries"
+        assert paths[0] not in cached._cache_bases, "the oldest base must be evicted (FIFO)"
+        assert paths[2] in cached._cache_bases, "the newest base must still be cached"
+        first_patch = cached[0][0]
+        assert first_patch.tobytes() == cached[0][0].tobytes(), (
+            "repeated fetches must stay deterministic (re-decoded after eviction)"
+        )
+    print("ok: base cache yields pixel-identical patches and stays bounded at 2 decoded bases")
+
+
 def check_aggregate_group_predictions() -> None:
     stats = {
         "loss": 0.25,
@@ -372,6 +413,7 @@ def main() -> None:
     check_patch_grid_positions()
     check_build_patch_entries()
     check_patch_dataset_fetch()
+    check_patch_base_cache()
     check_aggregate_group_predictions()
     check_aggregate_group_patch_counts()
     check_val_patches_per_image()

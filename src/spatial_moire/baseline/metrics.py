@@ -147,3 +147,51 @@ def plot_training_history(history: dict, output_path: Path) -> None:
 def save_metrics_json(metrics: dict, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(data=json.dumps(metrics, indent=JSON_INDENT), encoding=JSON_ENCODING)
+
+
+def aggregate_group_predictions(stats: dict, image_index: np.ndarray) -> dict:
+    """Average one evaluation pass's per-patch predictions into per-image decisions.
+
+    stats is the dict engine.evaluate returns — per-patch "labels" /
+    "probabilities" in loader order — and image_index is the patch dataset's
+    image_index array aligning entry order with the source samples, so the
+    caller must have evaluated in sequential fetch order (shuffle=False, the
+    for_validation / for_evaluation wiring). Patches of one image share their
+    source label, so the per-image probability is the mean of the image's patch
+    probabilities and the per-image label the shared source label: the decision
+    moves back onto whole images. The returned dict keeps engine.evaluate's
+    shape — "loss" stays the patch-level mean BCE, "accuracy" is recomputed per
+    image at the 0.5 probability midline, "labels" / "probabilities" are per
+    image — and adds "num_images", "num_patches" and "group_counts". Raises
+    ValueError when the arrays disagree in length or when patches of one image
+    carry conflicting labels.
+    """
+    probabilities = np.asarray(stats["probabilities"], dtype=np.float64)
+    labels = np.asarray(stats["labels"], dtype=np.int64)
+    index = np.asarray(image_index, dtype=np.int64)
+    if labels.size != index.size or probabilities.size != index.size:
+        raise ValueError(
+            f"stats holds {labels.size} labels / {probabilities.size} probabilities but image_index has "
+            f"{index.size} entries — every evaluated patch needs all three"
+        )
+    image_ids, inverse = np.unique(ar=index, return_inverse=True)
+    group_counts = np.bincount(inverse).astype(dtype=np.int64)
+    image_probabilities = np.asarray(
+        np.bincount(inverse, weights=probabilities) / group_counts, dtype=np.float64
+    )
+    image_labels = np.zeros(shape=image_ids.size, dtype=np.int64)
+    image_labels[inverse] = labels
+    if np.any(image_labels[inverse] != labels):
+        raise ValueError(
+            "patches of one image carry conflicting labels — the label must come from the image's class pool"
+        )
+    predictions = (image_probabilities >= CLASSIFICATION_THRESHOLD).astype(dtype=np.int64)
+    return {
+        "loss": stats.get("loss"),
+        "accuracy": float(np.mean(a=predictions == image_labels)) if image_ids.size else 0.0,
+        "labels": image_labels,
+        "probabilities": image_probabilities,
+        "num_images": int(image_ids.size),
+        "num_patches": int(index.size),
+        "group_counts": group_counts,
+    }

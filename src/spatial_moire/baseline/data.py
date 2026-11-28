@@ -28,6 +28,9 @@ from config import (
     MOIRE_IMAGE_FOLDERS_TRAIN,
     MOIRE_IMAGE_FOLDERS_VAL,
     MOIRE_LABEL,
+    PATCH_BASE_SIZE,
+    PATCH_SIZE,
+    PATCH_STRIDE,
     RANDOM_RESIZED_CROP_SCALE,
     TRAIN_CROP_SIZE,
 )
@@ -124,6 +127,98 @@ def split_datasets(
     return train_samples, val_samples, test_samples
 
 
+def patch_grid_positions(
+    image_width: int,
+    image_height: int,
+    patch_size: int = PATCH_SIZE,
+    patch_stride: int = PATCH_STRIDE,
+) -> list[tuple[int, int]]:
+    """Row-major (left, top) origins of the deterministic patch grid over one image.
+
+    Positions run left-to-right, then top-to-bottom, starting at (0, 0) with
+    patch_stride spacing; the trailing margin that a non-multiple grid leaves
+    at the right / bottom edge is simply not covered. With the config defaults
+    (patch_size 224, patch_stride 96) a 1024x1024 image yields a 9x9 grid of
+    81 patches. Raises ValueError for a non-positive size / stride or an
+    image smaller than patch_size.
+    """
+    if patch_size < 1:
+        raise ValueError(f"patch_size must be at least 1, got {patch_size}")
+    if patch_stride < 1:
+        raise ValueError(f"patch_stride must be at least 1, got {patch_stride}")
+    if image_width < patch_size or image_height < patch_size:
+        raise ValueError(
+            f"image {image_width}x{image_height} is smaller than patch_size {patch_size}; "
+            "pass base_size to build_patch_entries to normalize the image first"
+        )
+    columns = (image_width - patch_size) // patch_stride + 1
+    rows = (image_height - patch_size) // patch_stride + 1
+    return [(column * patch_stride, row * patch_stride) for row in range(rows) for column in range(columns)]
+
+
+def build_patch_entries(
+    samples: list[dict[str, Any]],
+    patch_size: int = PATCH_SIZE,
+    patch_stride: int = PATCH_STRIDE,
+    patches_per_image: int | None = None,
+    base_size: int | None = PATCH_BASE_SIZE,
+) -> tuple[list[dict[str, Any]], np.ndarray]:
+    """Expand {"path", "label"} samples into one entry per extracted patch.
+
+    Returns (entries, image_index): every entry is a fresh dict holding
+    "path", "label", "left" and "top" of one grid patch, and image_index is the
+    int64 array aligning every entry position with the index of its source
+    sample in samples (ascending, grouped by source) — consumers use it to
+    aggregate per-patch predictions back to per-image decisions. With
+    base_size set (the default) every image is treated as resized to
+    (base_size, base_size) before gridding, so the grid is uniform and no
+    image headers are opened here; with base_size None each image's native
+    size is read once and must be at least patch_size in both dimensions.
+    patches_per_image caps the grid per image by keeping evenly spaced
+    row-major positions (deterministic); None or a value <= 0 keeps every
+    grid patch.
+    """
+    if patches_per_image is not None and patches_per_image <= 0:
+        patches_per_image = None
+    entries: list[dict[str, Any]] = []
+    image_index: list[int] = []
+    for sample_index, sample in enumerate(samples):
+        if base_size is not None:
+            width = height = base_size
+        else:
+            with Image.open(sample["path"]) as image:
+                width, height = image.size
+        positions = patch_grid_positions(
+            image_width=width,
+            image_height=height,
+            patch_size=patch_size,
+            patch_stride=patch_stride,
+        )
+        if patches_per_image is not None and len(positions) > patches_per_image:
+            chosen = np.round(np.linspace(0, len(positions) - 1, patches_per_image)).astype(dtype=np.int64)
+            positions = [positions[int(position)] for position in chosen]
+        for left, top in positions:
+            entries.append({"path": sample["path"], "label": sample["label"], "left": left, "top": top})
+            image_index.append(sample_index)
+    return entries, np.asarray(image_index, dtype=np.int64)
+
+
+def load_patch_image(sample: dict[str, Any], patch_size: int, base_size: int | None) -> Image.Image:
+    """Open one sample's image, normalize it and crop the patch its entry names.
+
+    base_size resizes the image to (base_size, base_size) first (bilinear,
+    skipped when the size already matches) so the patch grid's field of view
+    matches the training normalization; base_size None keeps the native
+    resolution. "left" / "top" come from the entry dict built by
+    build_patch_entries.
+    """
+    image = Image.open(sample["path"]).convert(mode=IMAGE_COLOR_MODE)
+    if base_size is not None and image.size != (base_size, base_size):
+        image = image.resize(size=(base_size, base_size), resample=Image.Resampling.BILINEAR)
+    left = int(sample["left"])
+    top = int(sample["top"])
+    return image.crop(box=(left, top, left + patch_size, top + patch_size))
+
 class moire_dataset(Dataset):
     def __init__(self, samples: list[dict[str, Any]], transform: transforms.Compose | None = None):
         self.samples = samples
@@ -140,6 +235,49 @@ class moire_dataset(Dataset):
         return image, int(sample["label"])
 
 
+class patch_moire_dataset(moire_dataset):
+    """moire_dataset over the deterministic per-image patch grid (no augmentation).
+
+    __init__ expands the samples via build_patch_entries — every image becomes
+    its grid of "path" / "label" / "left" / "top" entries, optionally capped per
+    image — and __getitem__ returns one (patch, label) pair fetched through
+    load_patch_image (base_size resize + grid crop, fully deterministic: no
+    random crops, flips or moire synthesis). image_index aligns every entry
+    with its source sample, so per-patch probabilities can be averaged back
+    into per-image decisions (aggregate_group_predictions in
+    baseline/metrics.py).
+    """
+
+    def __init__(
+        self,
+        samples: list[dict[str, Any]],
+        transform: transforms.Compose | None = None,
+        patch_size: int = PATCH_SIZE,
+        patch_stride: int = PATCH_STRIDE,
+        patches_per_image: int | None = None,
+        base_size: int | None = PATCH_BASE_SIZE,
+    ) -> None:
+        entries, image_index = build_patch_entries(
+            samples=samples,
+            patch_size=patch_size,
+            patch_stride=patch_stride,
+            patches_per_image=patches_per_image,
+            base_size=base_size,
+        )
+        super().__init__(samples=entries, transform=transform)
+        self.patch_size = patch_size
+        self.patch_stride = patch_stride
+        self.base_size = base_size
+        self.image_index = image_index
+
+    def __getitem__(self, index: int) -> tuple[Any, int]:
+        sample = self.samples[index]
+        image = load_patch_image(sample=sample, patch_size=self.patch_size, base_size=self.base_size)
+        if self.transform is not None:
+            image = self.transform(image)
+        return image, int(sample["label"])
+
+
 class balanced_moire_dataset(moire_dataset):
     """moire_dataset whose virtual index space interleaves clean and moire slots.
 
@@ -147,13 +285,36 @@ class balanced_moire_dataset(moire_dataset):
     cycling modulo their pool size, so every contiguous even-length window of
     range(len(dataset)) — exactly what a DataLoader forms from sequential or
     balanced_shuffle_sampler order — holds half clean and half moire items,
-    however unbalanced the source samples are. The smaller pool is oversampled
-    (it repeats within one epoch); __len__ is 2 * max(n_clean, n_moire).
+    however unbalanced the source samples are. The smaller pool is
+    oversampled (it repeats within one epoch); __len__ is 2 * max(n_clean, n_moire).
     Raises ValueError when either class pool is empty.
+
+    With patch_size set, the samples are expanded into their full per-image
+    patch grids first (build_patch_entries), so the pools hold patches and one
+    epoch walks every patch; the fetch then crops the patch via
+    load_patch_image instead of opening the whole image. patches_per_image is
+    not offered here — patch grids are capped for validation / evaluation, not
+    for training.
     """
 
-    def __init__(self, samples: list[dict[str, Any]], transform: transforms.Compose | None = None) -> None:
+    def __init__(
+        self,
+        samples: list[dict[str, Any]],
+        transform: transforms.Compose | None = None,
+        patch_size: int | None = None,
+        patch_stride: int = PATCH_STRIDE,
+        base_size: int | None = PATCH_BASE_SIZE,
+    ) -> None:
+        if patch_size is not None:
+            samples, _image_index = build_patch_entries(
+                samples=samples,
+                patch_size=patch_size,
+                patch_stride=patch_stride,
+                base_size=base_size,
+            )
         super().__init__(samples=samples, transform=transform)
+        self.patch_size = patch_size
+        self.base_size = base_size if patch_size is not None else None
         self.clean_pool = [sample for sample in samples if int(sample["label"]) == CLEAN_LABEL]
         self.moire_pool = [sample for sample in samples if int(sample["label"]) == MOIRE_LABEL]
         if not self.clean_pool or not self.moire_pool:
@@ -170,7 +331,10 @@ class balanced_moire_dataset(moire_dataset):
         slot, want_moire = divmod(index, 2)
         pool = self.moire_pool if want_moire else self.clean_pool
         sample = pool[slot % len(pool)]
-        image = Image.open(sample["path"]).convert(mode=IMAGE_COLOR_MODE)
+        if self.patch_size is not None:
+            image = load_patch_image(sample=sample, patch_size=self.patch_size, base_size=self.base_size)
+        else:
+            image = Image.open(sample["path"]).convert(mode=IMAGE_COLOR_MODE)
         if self.transform is not None:
             image = self.transform(image)
         return image, int(sample["label"])
@@ -223,6 +387,29 @@ def build_train_transform(crop_size: int = TRAIN_CROP_SIZE) -> transforms.Compos
     )
 
 
+def build_patch_train_transform() -> transforms.Compose:
+    """Train transform for already-positioned patches: no random re-cropping.
+
+    The patch itself is the model input, so RandomResizedCrop is replaced by
+    nothing (the dataset's grid crop fixes the field of view); the photometric
+    train augmentations stay.
+    """
+    return transforms.Compose(
+        [
+            transforms.RandomHorizontalFlip(),
+            transforms.RandomVerticalFlip(),
+            transforms.ColorJitter(
+                brightness=COLOR_JITTER_BRIGHTNESS,
+                contrast=COLOR_JITTER_CONTRAST,
+                saturation=COLOR_JITTER_SATURATION,
+                hue=COLOR_JITTER_HUE,
+            ),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        ]
+    )
+
+
 def build_eval_transform(
     resize_size: int = EVAL_RESIZE_SIZE,
     crop_size: int = EVAL_CROP_SIZE,
@@ -231,6 +418,20 @@ def build_eval_transform(
         [
             transforms.Resize(size=(resize_size, resize_size)),
             transforms.CenterCrop(size=crop_size),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        ]
+    )
+
+
+def build_patch_eval_transform() -> transforms.Compose:
+    """Deterministic eval transform for patches: tensor + normalize only.
+
+    The patch dataset already fixed the geometry (base_size resize + grid
+    crop), so evaluation adds no resizing or cropping.
+    """
+    return transforms.Compose(
+        [
             transforms.ToTensor(),
             transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
         ]

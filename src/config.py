@@ -507,3 +507,21 @@ GROUP_GEOMETRIC_SHEAR_RANGE: tuple[float, float] = (-6.0, 6.0)
 GROUP_GEOMETRIC_TRANSLATE_PERCENT_RANGE: tuple[float, float] = (0.0, 0.04)
 GROUP_GEOMETRIC_FILL_VALUE: float = 0.5
 DEFOCUS_IMAGE_BLUR_SIGMA_RANGE: tuple[float, float] = (0.3, 0.9)
+
+# --- Patch-based training pipeline (train_baseline.py --patches) -------------------------
+# Patch mode slices every image into a deterministic overlapping patch grid:
+# the image is resized to (PATCH_BASE_SIZE, PATCH_BASE_SIZE) first (a no-op for
+# the square 1024x1024 LCDMoire images, but it normalizes the field of view of
+# the high-resolution external validation photos), then cropped at row-major
+# (left, top) origins spaced PATCH_STRIDE apart. 224/96 over 1024 yields a
+# 9x9 grid = 81 patches per image, so the 6000 train images expand to 486,000
+# train patches per epoch. PATCH_SIZE is also the model input size.
+PATCH_SIZE: int = 224
+PATCH_STRIDE: int = 96
+PATCH_BASE_SIZE: int = 1024
+# Cap on validation patches per val image: evenly spaced row-major grid picks
+# (deterministic, no augmentation); 0 disables the cap. Training always uses
+# the full per-image grid.
+VAL_PATCHES_PER_IMAGE: int = 4
+PATCH_OUTPUT_DIR: Path = REPO_ROOT / "results" / "baseline_resnet18_patches"
+TRAINING_REPORT_FILENAME: str = "training_report.html"

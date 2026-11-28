@@ -15,6 +15,7 @@ import json
 import random
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -30,12 +31,17 @@ from spatial_moire.baseline.data import (  # noqa: E402
     balanced_moire_dataset,
     balanced_shuffle_sampler,
     build_eval_transform,
+    build_patch_eval_transform,
+    build_patch_train_transform,
     build_train_transform,
     moire_dataset,
+    patch_grid_positions,
+    patch_moire_dataset,
     split_datasets,
 )
 from spatial_moire.baseline.engine import evaluate, run_training  # noqa: E402
 from spatial_moire.baseline.metrics import (  # noqa: E402
+    aggregate_group_predictions,
     classification_report_text,
     compute_binary_metrics,
     plot_confusion_matrix,
@@ -43,6 +49,7 @@ from spatial_moire.baseline.metrics import (  # noqa: E402
     save_metrics_json,
 )
 from spatial_moire.baseline.model import build_resnet18_classifier, load_model_checkpoint  # noqa: E402
+from spatial_moire.baseline.report import write_training_report  # noqa: E402
 from config import (  # noqa: E402
     BEST_MODEL_FILENAME,
     CLASSIFICATION_THRESHOLD,
@@ -59,6 +66,10 @@ from config import (  # noqa: E402
     LEARNING_RATE,
     MOIRE_AUGMENT_PROB,
     MOIRE_LABEL,
+    PATCH_BASE_SIZE,
+    PATCH_OUTPUT_DIR,
+    PATCH_SIZE,
+    PATCH_STRIDE,
     PIN_MEMORY,
     TEST_METRICS_FILENAME,
     TRAIN_BALANCED_BATCHES,
@@ -69,8 +80,10 @@ from config import (  # noqa: E402
     TRAIN_PRETRAINED,
     TRAIN_SHUFFLE,
     TRAINING_CURVES_FILENAME,
+    TRAINING_REPORT_FILENAME,
     VAL_NUM_WORKERS_DIVISOR,
     VAL_NUM_WORKERS_MIN,
+    VAL_PATCHES_PER_IMAGE,
     VAL_PERSISTENT_WORKERS,
     WEIGHT_DECAY,
 )
@@ -90,7 +103,22 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Train, validate and test-evaluate the ResNet-18 moire detection baseline on the local LCDMoire subset."
     )
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help=f"directory for checkpoints and artifacts (default: {DEFAULT_OUTPUT_DIR}, or {PATCH_OUTPUT_DIR} with --patches)",
+    )
+    parser.add_argument(
+        "--patches",
+        action="store_true",
+        help=(
+            "patch mode: slice every image into the deterministic "
+            f"{PATCH_SIZE}x{PATCH_SIZE} / {PATCH_STRIDE}px patch grid over the {PATCH_BASE_SIZE}x{PATCH_BASE_SIZE} base image "
+            "and train on single patches; per-epoch validation and the test evaluation average each image's "
+            "patch probabilities back into per-image decisions"
+        ),
+    )
     parser.add_argument("--epochs", type=int, default=TRAIN_EPOCHS)
     parser.add_argument("--batch-size", type=int, default=TRAIN_BATCH_SIZE)
     parser.add_argument(
@@ -121,10 +149,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--moire-augment-prob",
         type=float,
-        default=MOIRE_AUGMENT_PROB,
+        default=None,
         help=(
             "probability that a moire-class train fetch receives one additional synthesized moire "
-            "pattern; clean fetches never become moire and labels never change"
+            "pattern; clean fetches never become moire and labels never change "
+            f"(default: {MOIRE_AUGMENT_PROB}, or 0.0 with --patches)"
         ),
     )
     parser.add_argument(
@@ -263,6 +292,15 @@ class Moire_Detection_DataLoader(DataLoader):
 def main() -> None:
     args = parse_args()
     seed_everything(seed=args.seed)
+    if args.moire_augment_prob is None:
+        args.moire_augment_prob = 0.0 if args.patches else MOIRE_AUGMENT_PROB
+    if args.patches and (args.moire_augment_prob > 0.0 or args.group_augment):
+        raise ValueError(
+            "--patches trains on the raw deterministic patch grid — moire / group augmentation is only "
+            "available in the full-image default mode; drop --moire-augment-prob / --group-augment or drop --patches"
+        )
+    if args.output_dir is None:
+        args.output_dir = PATCH_OUTPUT_DIR if args.patches else DEFAULT_OUTPUT_DIR
     if args.balance_batches and (args.batch_size < 2 or args.batch_size % 2 != 0):
         raise ValueError(f"balanced train batches require an even batch size of at least 2, got {args.batch_size}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -293,9 +331,30 @@ def main() -> None:
     else:
         print("test: no test source folders configured — test evaluation will be skipped", flush=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    if args.patches:
+        patches_per_image = len(patch_grid_positions(image_width=PATCH_BASE_SIZE, image_height=PATCH_BASE_SIZE))
+        print(
+            f"patch mode: {PATCH_SIZE}x{PATCH_SIZE} patches every {PATCH_STRIDE}px over the "
+            f"{PATCH_BASE_SIZE}x{PATCH_BASE_SIZE} base image — {patches_per_image} patches per image; "
+            "per-image decisions average the per-patch probabilities",
+            flush=True,
+        )
 
     train_type_names = list(MOIRE_TYPES) if args.moire_augment_types is None else sorted(args.moire_augment_types)
-    if args.moire_augment_prob > 0.0 or args.group_augment:
+    if args.patches:
+        if args.balance_batches:
+            train_set = balanced_moire_dataset(
+                samples=train_samples,
+                transform=build_patch_train_transform(),
+                patch_size=PATCH_SIZE,
+            )
+        else:
+            train_set = patch_moire_dataset(samples=train_samples, transform=build_patch_train_transform())
+        print(
+            f"patch training set: {len(train_set)} patches per epoch over {len(train_samples)} train images",
+            flush=True,
+        )
+    elif args.moire_augment_prob > 0.0 or args.group_augment:
         train_group_names = list(AUGMENTATION_GROUPS) if args.augment_groups is None else sorted(args.augment_groups)
         group_count_range = (
             GROUP_AUGMENT_COUNT_RANGE if args.augment_group_count is None else tuple(args.augment_group_count)
@@ -356,8 +415,22 @@ def main() -> None:
         balance_batches=args.balance_batches,
     )
     val_loader: Moire_Detection_DataLoader | None = None
+    val_image_index: np.ndarray | None = None
     if val_samples:
-        val_set = moire_dataset(samples=val_samples, transform=build_eval_transform())
+        if args.patches:
+            val_set = patch_moire_dataset(
+                samples=val_samples,
+                transform=build_patch_eval_transform(),
+                patches_per_image=VAL_PATCHES_PER_IMAGE,
+            )
+            val_image_index = val_set.image_index
+            print(
+                f"patch validation set: {len(val_set)} patches — {VAL_PATCHES_PER_IMAGE} evenly spaced patches "
+                "per val image (deterministic), aggregated back to per-image metrics",
+                flush=True,
+            )
+        else:
+            val_set = moire_dataset(samples=val_samples, transform=build_eval_transform())
         val_loader = Moire_Detection_DataLoader.for_validation(
             dataset=val_set,
             batch_size=args.batch_size,
@@ -375,6 +448,7 @@ def main() -> None:
         learning_rate=args.learning_rate,
         weight_decay=args.weight_decay,
         progress=not args.no_progress,
+        val_image_index=val_image_index,
     )
 
     history_path = args.output_dir / HISTORY_FILENAME
@@ -388,49 +462,120 @@ def main() -> None:
     else:
         print(f"best epoch: {history['best_epoch']} | best val F1: {history['best_val_f1']:.4f}", flush=True)
 
-    if not test_samples:
-        print("test evaluation skipped: no test source folders configured", flush=True)
-        print(f"outputs written to {args.output_dir}", flush=True)
-        return
-
-    checkpoint_path = args.output_dir / BEST_MODEL_FILENAME
-    checkpoint = load_model_checkpoint(model=model, checkpoint_path=checkpoint_path)
-    if checkpoint["val_f1"] is None:
-        print(f"loaded checkpoint from epoch {checkpoint['epoch']} (no validation — final training epoch)", flush=True)
+    test_metrics: dict | None = None
+    if test_samples:
+        checkpoint_path = args.output_dir / BEST_MODEL_FILENAME
+        checkpoint = load_model_checkpoint(model=model, checkpoint_path=checkpoint_path)
+        if checkpoint["val_f1"] is None:
+            print(f"loaded checkpoint from epoch {checkpoint['epoch']} (no validation — final training epoch)", flush=True)
+        else:
+            print(f"loaded checkpoint from epoch {checkpoint['epoch']} (val F1 = {checkpoint['val_f1']:.4f})", flush=True)
+        if args.patches:
+            test_set = patch_moire_dataset(samples=test_samples, transform=build_patch_eval_transform())
+            print(
+                f"patch test set: {len(test_set)} patches over {len(test_samples)} test images "
+                "(full per-image grid — probabilities average back into per-image decisions)",
+                flush=True,
+            )
+        else:
+            test_set = moire_dataset(samples=test_samples, transform=build_eval_transform())
+        test_loader = Moire_Detection_DataLoader.for_evaluation(
+            dataset=test_set,
+            batch_size=EVAL_BATCH_SIZE,
+            num_workers=EVAL_NUM_WORKERS,
+        )
+        criterion = nn.BCEWithLogitsLoss()
+        test_stats = evaluate(model=model, loader=test_loader, criterion=criterion, device=device)
+        patch_test_accuracy: float | None = None
+        if args.patches:
+            patch_test_accuracy = test_stats["accuracy"]
+            test_stats = aggregate_group_predictions(stats=test_stats, image_index=test_set.image_index)
+        metrics = compute_binary_metrics(
+            labels=test_stats["labels"],
+            probabilities=test_stats["probabilities"],
+            threshold=args.threshold,
+        )
+        metrics["test_loss"] = test_stats["loss"]
+        metrics["checkpoint_epoch"] = int(checkpoint["epoch"])
+        if args.patches:
+            metrics["patch_accuracy"] = patch_test_accuracy
+            metrics["num_test_patches"] = int(test_stats["num_patches"])
+        save_metrics_json(metrics=metrics, path=args.output_dir / TEST_METRICS_FILENAME)
+        plot_confusion_matrix(
+            labels=test_stats["labels"],
+            probabilities=test_stats["probabilities"],
+            output_path=args.output_dir / CONFUSION_MATRIX_FILENAME,
+            threshold=args.threshold,
+        )
+        print(classification_report_text(labels=test_stats["labels"], probabilities=test_stats["probabilities"], threshold=args.threshold))
+        print(
+            "test | accuracy {:.4f} | precision {:.4f} | recall {:.4f} | F1 {:.4f} | ROC-AUC {:.4f}".format(
+                metrics["accuracy"],
+                metrics["precision"],
+                metrics["recall"],
+                metrics["f1"],
+                metrics.get("roc_auc", float("nan")),
+            ),
+            flush=True,
+        )
+        if args.patches:
+            print(
+                f"test | {test_stats['num_patches']} patches over {test_stats['num_images']} images | "
+                f"patch accuracy {patch_test_accuracy:.4f} | per-image decisions averaged from patch probabilities",
+                flush=True,
+            )
+        test_metrics = metrics
     else:
-        print(f"loaded checkpoint from epoch {checkpoint['epoch']} (val F1 = {checkpoint['val_f1']:.4f})", flush=True)
-    test_set = moire_dataset(samples=test_samples, transform=build_eval_transform())
-    test_loader = Moire_Detection_DataLoader.for_evaluation(
-        dataset=test_set,
-        batch_size=EVAL_BATCH_SIZE,
-        num_workers=EVAL_NUM_WORKERS,
-    )
-    criterion = nn.BCEWithLogitsLoss()
-    test_stats = evaluate(model=model, loader=test_loader, criterion=criterion, device=device)
-    metrics = compute_binary_metrics(
-        labels=test_stats["labels"],
-        probabilities=test_stats["probabilities"],
-        threshold=args.threshold,
-    )
-    metrics["test_loss"] = test_stats["loss"]
-    metrics["checkpoint_epoch"] = int(checkpoint["epoch"])
-    save_metrics_json(metrics=metrics, path=args.output_dir / TEST_METRICS_FILENAME)
-    plot_confusion_matrix(
-        labels=test_stats["labels"],
-        probabilities=test_stats["probabilities"],
-        output_path=args.output_dir / CONFUSION_MATRIX_FILENAME,
-        threshold=args.threshold,
-    )
-    print(classification_report_text(labels=test_stats["labels"], probabilities=test_stats["probabilities"], threshold=args.threshold))
-    print(
-        "test | accuracy {:.4f} | precision {:.4f} | recall {:.4f} | F1 {:.4f} | ROC-AUC {:.4f}".format(
-            metrics["accuracy"],
-            metrics["precision"],
-            metrics["recall"],
-            metrics["f1"],
-            metrics.get("roc_auc", float("nan")),
-        ),
-        flush=True,
+        print("test evaluation skipped: no test source folders configured", flush=True)
+
+    run_settings: list[tuple[str, Any]] = [
+        ("mode", "patch grid (--patches)" if args.patches else "full images"),
+        ("device", str(device)),
+        ("seed", args.seed),
+        ("epochs", args.epochs),
+        ("batch size", args.batch_size),
+        ("balanced batches", bool(args.balance_batches)),
+        ("learning rate", args.learning_rate),
+        ("weight decay", args.weight_decay),
+        ("train samples", len(train_samples)),
+        ("val samples", len(val_samples) if val_samples else "none — trained without validation"),
+        ("test samples", len(test_samples) if test_samples else "none — test evaluation skipped"),
+    ]
+    if args.patches:
+        run_settings += [
+            ("patch size", PATCH_SIZE),
+            ("patch stride", PATCH_STRIDE),
+            ("patch base size", PATCH_BASE_SIZE),
+            ("val patches per image", VAL_PATCHES_PER_IMAGE),
+            ("train patches per epoch", len(train_set)),
+        ]
+    notes: list[str] = []
+    if args.patches:
+        notes.append(
+            "patch mode: per-epoch validation and the held-out test evaluation average each image's patch "
+            "probabilities into one per-image decision; the reported loss is the mean per-patch BCE and "
+            "patch_accuracy is the raw patch-level accuracy of the same pass"
+        )
+        notes.append(
+            "validation walks only the evenly spaced VAL_PATCHES_PER_IMAGE patches per image; the test "
+            "evaluation walks every patch of the full per-image grid"
+        )
+        notes.append(
+            "moire / group augmentation is not applied in patch mode; the patch train transform keeps flips "
+            "and color jitter"
+        )
+    else:
+        notes.append("full-image mode: validation / test metrics are computed per image directly")
+    write_training_report(
+        output_path=args.output_dir / TRAINING_REPORT_FILENAME,
+        history=history,
+        run_settings=run_settings,
+        test_metrics=test_metrics,
+        images=[
+            ("training curves", args.output_dir / TRAINING_CURVES_FILENAME),
+            ("confusion matrix", args.output_dir / CONFUSION_MATRIX_FILENAME),
+        ],
+        notes=notes,
     )
     print(f"outputs written to {args.output_dir}", flush=True)
 

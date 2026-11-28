@@ -113,14 +113,25 @@ assignments — come from `src/config.py` (see [Dataset and splits](#dataset-and
 
 ```bash
 # Train, validate and test-evaluate the ResNet-18 baseline in one run
-# (writes best_model.pt, history.json, training_curves.png and, when the
-# test folder lists hold a source, test_metrics.json + confusion_matrix.png
-# into results/baseline_resnet18)
+# (writes best_model.pt, history.json, training_curves.png,
+# training_report.html and, when the test folder lists hold a source,
+# test_metrics.json + confusion_matrix.png into results/baseline_resnet18)
 python src/train_baseline.py
+
+# Patch (tiled) variant: slice every image into the deterministic
+# 224x224 / 96px patch grid over the 1024x1024 base image, train on single
+# patches, and average each image's patch probabilities back into per-image
+# validation / test decisions (same artifacts under
+# results/baseline_resnet18_patches; moire / group augmentation is off)
+python src/train_baseline.py --patches
 
 # Re-evaluate the trained checkpoint on the config test folder lists
 # (test_metrics.json + confusion_matrix.png next to the checkpoint)
 python src/evaluate.py
+
+# Re-evaluate the patch-mode checkpoint the same way (full per-image patch
+# grid, per-image decisions)
+python src/evaluate.py --patches
 
 # Ad hoc / cross-dataset check on explicit folder pairs — e.g. the
 # foreign UHDM test split (writes results/uhdm_eval)
@@ -136,10 +147,22 @@ python src/preview_train_augmentation.py
 Per-epoch validation and the final test evaluation follow the val / test
 folder lists in `src/config.py`: with no validation source training runs
 without validation (the checkpoint is the final epoch); with no test source
-the test evaluation is skipped.
+the test evaluation is skipped. Every run also writes
+`training_report.html` — a self-contained summary (run settings, per-epoch
+history, best checkpoint, held-out test metrics and the PNG figures embedded
+as base64) that renders offline with no external resources.
+
+In patch mode the decisions of per-epoch validation and the held-out test
+evaluation are per-image: the model scores every patch of an image and the
+patch probabilities average into one decision (validation walks
+`VAL_PATCHES_PER_IMAGE` evenly spaced patches per image, the test evaluation
+the full grid). The reported loss stays the mean per-patch BCE and
+`patch_accuracy` in the test metrics keeps the raw patch-level accuracy of
+the same pass.
 
 Useful flags: `--epochs`, `--batch-size`, `--seed` (train — fixes the
-augmentation and DataLoader draws for reproducibility), `--moire-augment-prob`,
+augmentation and DataLoader draws for reproducibility), `--patches` (train /
+evaluate — the patch-grid mode above), `--moire-augment-prob`,
 `--group-augment`, `--threshold` (train — decision threshold of the test
 evaluation), `--model-dir`, `--clean-folders`, `--moire-folders`,
 `--output-dir`, `--threshold` (evaluate — checkpoint evaluation on the

@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from spatial_moire.baseline.metrics import compute_binary_metrics
+from spatial_moire.baseline.metrics import aggregate_group_predictions, compute_binary_metrics
 from spatial_moire.baseline.progress import format_progress_row, gpu_memory_string, train_header, val_header, yolo_tqdm
 from config import BEST_MODEL_FILENAME, LEARNING_RATE, TRAIN_EPOCHS, WEIGHT_DECAY
 
@@ -104,7 +104,17 @@ def run_training(
     learning_rate: float = LEARNING_RATE,
     weight_decay: float = WEIGHT_DECAY,
     progress: bool = True,
+    val_image_index: np.ndarray | None = None,
 ) -> dict:
+    """Train one Moire_Detection_DataLoader setup and return the epoch history.
+
+    val_image_index is the patch-mode hook: the patch validation dataset's
+    image_index array (sequential fetch order, shuffle=False), whose groups get
+    aggregated back onto per-image decisions before the metrics — so the
+    history's val_accuracy / val_f1 and the best-F1 checkpoint selection track
+    whole images while val_loss stays the patch-level mean BCE. None keeps the
+    plain per-sample (full-image) validation behavior.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     criterion = nn.BCEWithLogitsLoss()
     optimizer = torch.optim.AdamW(params=model.parameters(), lr=learning_rate, weight_decay=weight_decay)
@@ -155,6 +165,8 @@ def run_training(
                 progress_desc=val_header() if progress else None,
                 progress=progress,
             )
+            if val_image_index is not None:
+                val_stats = aggregate_group_predictions(stats=val_stats, image_index=val_image_index)
             val_metrics = compute_binary_metrics(labels=val_stats["labels"], probabilities=val_stats["probabilities"])
         lr_used = optimizer.param_groups[0]["lr"]
         scheduler.step()

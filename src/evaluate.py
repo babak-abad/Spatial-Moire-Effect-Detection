@@ -25,11 +25,14 @@ if str(SRC_ROOT) not in sys.path:
 
 from spatial_moire.baseline.data import (  # noqa: E402
     build_eval_transform,
+    build_patch_eval_transform,
     collect_class_samples,
     moire_dataset,
+    patch_moire_dataset,
 )
 from spatial_moire.baseline.engine import evaluate  # noqa: E402
 from spatial_moire.baseline.metrics import (  # noqa: E402
+    aggregate_group_predictions,
     classification_report_text,
     compute_binary_metrics,
     plot_confusion_matrix,
@@ -48,6 +51,10 @@ from config import (  # noqa: E402
     EVAL_SHUFFLE,
     MOIRE_IMAGE_FOLDERS_TEST,
     MOIRE_LABEL,
+    PATCH_BASE_SIZE,
+    PATCH_OUTPUT_DIR,
+    PATCH_SIZE,
+    PATCH_STRIDE,
     PIN_MEMORY,
     TEST_METRICS_FILENAME,
 )
@@ -55,7 +62,20 @@ from config import (  # noqa: E402
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate a trained moire detection checkpoint on clean/moire folder lists.")
-    parser.add_argument("--model-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help="directory holding the checkpoint")
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        default=None,
+        help=f"directory holding the checkpoint (default: {DEFAULT_OUTPUT_DIR}, or {PATCH_OUTPUT_DIR} with --patches)",
+    )
+    parser.add_argument(
+        "--patches",
+        action="store_true",
+        help=(
+            "evaluate on the deterministic per-image patch grid and average the per-patch probabilities "
+            "into per-image decisions (matches train_baseline.py --patches)"
+        ),
+    )
     parser.add_argument("--clean-folders", type=Path, nargs="+", default=None, help="clean-class image folders (default: CLEAN_IMAGE_FOLDERS_TEST)")
     parser.add_argument("--moire-folders", type=Path, nargs="+", default=None, help="moire-class image folders (default: MOIRE_IMAGE_FOLDERS_TEST)")
     parser.add_argument("--output-dir", type=Path, default=None, help="directory for the metrics and confusion matrix (default: the model directory)")
@@ -73,11 +93,12 @@ def main() -> None:
     moire_folders = list(args.moire_folders) if args.moire_folders is not None else list(MOIRE_IMAGE_FOLDERS_TEST)
     if not clean_folders and not moire_folders:
         raise ValueError("no evaluation source: both the clean and moire folder lists are empty")
-    output_dir = args.model_dir if args.output_dir is None else args.output_dir
+    model_dir = args.model_dir if args.model_dir is not None else (PATCH_OUTPUT_DIR if args.patches else DEFAULT_OUTPUT_DIR)
+    output_dir = model_dir if args.output_dir is None else args.output_dir
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"device: {device}", flush=True)
 
-    checkpoint_path = args.model_dir / BEST_MODEL_FILENAME
+    checkpoint_path = model_dir / BEST_MODEL_FILENAME
     model = build_resnet18_classifier(pretrained=False)
     checkpoint = load_model_checkpoint(model=model, checkpoint_path=checkpoint_path)
     model = model.to(device=device)
@@ -94,7 +115,16 @@ def main() -> None:
         f" from {len(moire_folders)} moire and {len(clean_folders)} clean folders",
         flush=True,
     )
-    dataset = moire_dataset(samples=samples, transform=build_eval_transform())
+    if args.patches:
+        dataset = patch_moire_dataset(samples=samples, transform=build_patch_eval_transform())
+        print(
+            f"patch evaluation: {len(dataset)} patches over {len(samples)} images "
+            f"({PATCH_SIZE}x{PATCH_SIZE} every {PATCH_STRIDE}px over the {PATCH_BASE_SIZE}x{PATCH_BASE_SIZE} base image) — "
+            "per-patch probabilities average into per-image decisions",
+            flush=True,
+        )
+    else:
+        dataset = moire_dataset(samples=samples, transform=build_eval_transform())
     loader = DataLoader(
         dataset=dataset,
         batch_size=args.batch_size,
@@ -104,6 +134,10 @@ def main() -> None:
     )
     criterion = nn.BCEWithLogitsLoss()
     stats = evaluate(model=model, loader=loader, criterion=criterion, device=device)
+    patch_accuracy: float | None = None
+    if args.patches:
+        patch_accuracy = stats["accuracy"]
+        stats = aggregate_group_predictions(stats=stats, image_index=dataset.image_index)
 
     metrics = compute_binary_metrics(
         labels=stats["labels"],
@@ -114,6 +148,10 @@ def main() -> None:
     metrics["checkpoint_epoch"] = int(checkpoint["epoch"])
     metrics["clean_folders"] = [str(folder) for folder in clean_folders]
     metrics["moire_folders"] = [str(folder) for folder in moire_folders]
+    if args.patches:
+        metrics["patch_accuracy"] = patch_accuracy
+        metrics["num_images"] = int(stats["num_images"])
+        metrics["num_patches"] = int(stats["num_patches"])
     save_metrics_json(metrics=metrics, path=output_dir / TEST_METRICS_FILENAME)
     plot_confusion_matrix(
         labels=stats["labels"],
@@ -132,6 +170,12 @@ def main() -> None:
         ),
         flush=True,
     )
+    if args.patches:
+        print(
+            f"evaluate | {stats['num_patches']} patches over {stats['num_images']} images | "
+            f"patch accuracy {patch_accuracy:.4f} | per-image decisions averaged from patch probabilities",
+            flush=True,
+        )
     print(f"outputs written to {output_dir}", flush=True)
 
 

@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Transform reference: RandomResizedCrop and the sliding-window eval geometry</title>
+<style>
+body{font-family:system-ui,"Segoe UI",sans-serif;margin:24px auto;max-width:980px;padding:0 16px;color:#1b1b1b;background:#fafafa;line-height:1.45}
+h1{font-size:22px;margin-bottom:2px}h2{font-size:17px;border-bottom:2px solid #2e7d32;padding-bottom:4px;margin-top:26px}
+h3{font-size:14.5px;margin-bottom:4px}
+code{font-family:Consolas,monospace;background:#f0f0f0;padding:1px 4px;font-size:12.5px}
+pre{font-family:Consolas,monospace;background:#f0f0f0;padding:8px 10px;overflow-x:auto;font-size:12.5px}
+table{border-collapse:collapse;font-size:13px;margin:8px 0}th,td{border:1px solid #ccc;padding:4px 8px;text-align:left}th{background:#eee}
+.node{border:1.5px solid #2e7d32;border-radius:6px;padding:6px 10px;background:#e8f5e9;font-size:12.5px;margin:4px 0}
+.hot{border-color:#c62828;background:#fdecea}
+.arrow{color:#555;text-align:center;font-size:14px;margin:2px 0}
+.ok{color:#1b5e20;font-weight:600}.no{color:#c62828;font-weight:600}.meta{color:#555;font-size:12.5px}
+ul{margin:6px 0}li{margin:3px 0}
+</style>
+</head>
+<body>
+<h1>Transform reference: <code>RandomResizedCrop</code> and the sliding-window eval geometry</h1>
+<p class="meta">Spatial-Moire-Effect-Detection &middot; 2026-11-29 &middot; the geometry transforms of <code>src/spatial_moire/baseline/data.py</code> (knobs: <code>TRAIN_CROP_SIZE</code> / <code>RANDOM_RESIZED_CROP_SCALE</code> in <code>src/config.py</code>) &middot; companion to <code>docs/patch_cache_implementation_plan.html</code> (the base cache that feeds the patch geometry)</p>
+
+<h2>1. RandomResizedCrop &mdash; random, train-time-only augmentation</h2>
+<p><code>transforms.RandomResizedCrop(size=224, scale=(0.6, 1.0))</code> &mdash; the first step of <code>build_train_transform</code>. Every time a whole-image training fetch happens, it:</p>
+<ul>
+<li>picks a random rectangular region whose <b>area is 60-100% of the whole image</b> (<code>RANDOM_RESIZED_CROP_SCALE = (0.6, 1.0)</code>) with an aspect ratio within torchvision's default <code>ratio=(3/4, 4/3)</code>;</li>
+<li>crops that region out and <b>resizes (squashes or stretches) it to exactly 224&times;224</b> (<code>TRAIN_CROP_SIZE</code>) &mdash; the source region's aspect ratio is not preserved.</li>
+</ul>
+<p>The same image yields a <i>different</i> tensor on every fetch: the model keeps seeing new sub-framings and scales across epochs, which combats overfitting and teaches scale/translation tolerance. (If no candidate satisfies both constraints after 10 attempts, it falls back to a center-weighted crop.) It is <b>train-time augmentation only</b> &mdash; no evaluation stage uses it anymore.</p>
+
+<h2>2. The whole-image eval pass &mdash; removed</h2>
+<p>Validation and testing used to run a whole-image pass through <code>build_eval_transform</code> (<code>Resize(256&sup2;) &rarr; CenterCrop(224)</code>, the standard ImageNet evaluation recipe, knobs <code>EVAL_RESIZE_SIZE</code> / <code>EVAL_CROP_SIZE</code>). That pass &mdash; and with it <code>build_eval_transform</code> and both constants &mdash; has been <b>removed</b>: every evaluation stage (per-epoch validation, the post-training test stage of <code>train_baseline.py</code> and every <code>evaluate.py</code> run) is now <b>sliding-window based</b> in both training modes. The geometry of an evaluated window comes from the patch dataset itself (base resize + deterministic 9&times;9 grid of 224&sup2; windows) and the only transform that runs on a fetched window is <code>build_patch_eval_transform</code>: ToTensor &rarr; Normalize, fully deterministic.</p>
+
+<h2>3. Side by side</h2>
+<table>
+<tr><th></th><th>RandomResizedCrop</th><th>sliding-window eval geometry</th></tr>
+<tr><th>randomness</th><td>full &mdash; region, scale, aspect ratio</td><td>none (fixed grid windows, ToTensor + Normalize)</td></tr>
+<tr><th>purpose</th><td>train-time augmentation (scale / translation variety)</td><td>deterministic eval geometry (reproducible metrics)</td></tr>
+<tr><th>region</th><td>random 60-100% of the image area</td><td>every fixed 224&sup2; window of the 9&times;9 grid over the 1024&sup2; base</td></tr>
+<tr><th>output</th><td>224&sup2;, squashed/stretched to fit</td><td>224&sup2;, a pure crop (aspect preserved)</td></tr>
+<tr><th>call site</th><td>build_train_transform</td><td>patch_moire_dataset + build_patch_eval_transform</td></tr>
+<tr><th>config knobs</th><td>TRAIN_CROP_SIZE, RANDOM_RESIZED_CROP_SCALE</td><td>PATCH_SIZE, PATCH_STRIDE, PATCH_BASE_SIZE</td></tr>
+</table>
+<pre>TRAIN_CROP_SIZE: int = 224                                   # train-time RandomResizedCrop target
+RANDOM_RESIZED_CROP_SCALE: tuple[float, float] = (0.6, 1.0)  # train-time crop area range
+PATCH_SIZE: int = 224          # sliding-window size (also the model input)
+PATCH_STRIDE: int = 96         # window spacing over the base image
+PATCH_BASE_SIZE: int = 1024    # every image is gridded at this base size</pre>
+
+<h2>4. Where they sit in this pipeline</h2>
+<h3>whole-image training mode (train fetches see one full image)</h3>
+<div class="node"><b>train</b> &mdash; build_train_transform: <b>RandomResizedCrop(224, scale=(0.6, 1.0))</b> &rarr; RandomHorizontalFlip &rarr; RandomVerticalFlip &rarr; ColorJitter &rarr; ToTensor &rarr; Normalize</div>
+<div class="node"><b>val / test</b> &mdash; patch_moire_dataset + build_patch_eval_transform: decode &rarr; base resize &rarr; fixed grid window &rarr; ToTensor &rarr; Normalize &mdash; <i>(deterministic sliding window)</i></div>
+<h3>patch training mode (the dataset already fixed the geometry)</h3>
+<div class="node"><b>train</b> &mdash; build_patch_train_transform: flips &rarr; ColorJitter &rarr; ToTensor &rarr; Normalize &mdash; <i>(geometric randomness dropped, photometric kept)</i></div>
+<div class="node"><b>val / test</b> &mdash; build_patch_eval_transform: ToTensor &rarr; Normalize &mdash; <i>(fully deterministic)</i></div>
+<p class="meta">Patch geometry comes from the dataset itself: decode &rarr; resize to the 1024&sup2; base (cached per worker) &rarr; fixed 9&times;9 grid of 224&sup2; windows &rarr; the transforms above run on each cropped window. Per-epoch validation scores every window of the grid via <code>evaluate_patches</code>; the test stage runs one sliding-window pass and reports both <code>evaluate_patches</code> (patch-level) and <code>evaluate_images</code> (image is moire when more than <code>PATCH_MOIRE_COUNT_THRESHOLD</code> of its windows are moire).</p>
+
+<h2>5. Design notes</h2>
+<ul>
+<li><b>Patch mode drops both transforms on purpose</b>: the dataset's own geometry (base_size 1024&sup2; resize + the 9&times;9 grid of 224&sup2; windows) fixes every patch's field of view. Any extra crop or resize would change what the model sees and break the deterministic 81-patch grid that the whole-image criterion depends on. <code>tests/test_patches.py</code> (<code>check_patch_transforms</code>) asserts that <code>RandomResizedCrop</code>, <code>Resize</code> and <code>CenterCrop</code> are all absent from the patch train transform.</li>
+<li><b>Transforms run after the dataset's crop</b>: <code>PIL.Image.crop()</code> returns a copy, so the transforms (and their randomness) can never mutate the per-worker cached base images introduced by the decode-once base cache (commit 94d25a3, <code>docs/patch_cache_implementation_plan.html</code>).</li>
+<li><b>What survives in patch mode</b>: flips and ColorJitter stay in the patch train transform (flips do not move content across patch borders; photometric jitter does not change geometry); the patch eval transform is ToTensor + Normalize only.</li>
+</ul>
+<p class="meta">Documentation only &mdash; this page describes existing code and changes no behavior: <code>build_train_transform</code>, <code>build_patch_train_transform</code>, <code>build_patch_eval_transform</code> in <code>src/spatial_moire/baseline/data.py</code> (<code>build_eval_transform</code> was removed with the whole-image evaluation pass).</p>
+
+</body>
+</html>

@@ -44,31 +44,26 @@ HISTORY_COLUMNS: tuple[tuple[str, str], ...] = (
 )
 
 TEST_METRIC_LABELS: tuple[tuple[str, str], ...] = (
-    ("threshold", "decision threshold"),
-    ("num_samples", "images evaluated"),
-    ("accuracy", "accuracy"),
-    ("precision", "precision"),
-    ("recall", "recall"),
-    ("f1", "F1"),
-    ("roc_auc", "ROC-AUC"),
-    ("test_loss", "loss"),
-    ("loss", "loss"),
+    ("patch_threshold", "patch decision threshold (window is moire at p >= threshold)"),
+    ("patch_num_samples", "windows (patches) evaluated"),
+    ("patch_loss", "patch loss (mean BCE per window)"),
+    ("patch_accuracy", "patch accuracy"),
+    ("patch_precision", "patch precision"),
+    ("patch_recall", "patch recall"),
+    ("patch_f1", "patch F1"),
+    ("patch_roc_auc", "patch ROC-AUC"),
+    ("image_count_threshold", "image criterion threshold (image is moire when more than N windows are moire)"),
+    ("image_probability_threshold", "image criterion per-window probability threshold"),
+    ("image_num_samples", "images evaluated"),
+    ("image_num_patches", "windows covered by the image pass"),
+    ("image_patches_per_image", "windows per image"),
+    ("image_accuracy", "image accuracy"),
+    ("image_precision", "image precision"),
+    ("image_recall", "image recall"),
+    ("image_f1", "image F1"),
+    ("image_mean_moire_windows_clean", "mean moire windows per clean image"),
+    ("image_mean_moire_windows_moire", "mean moire windows per moire image"),
     ("checkpoint_epoch", "checkpoint epoch"),
-    ("num_test_patches", "patches evaluated"),
-    ("num_patches", "patches evaluated"),
-    ("num_images", "images evaluated"),
-    ("patch_accuracy", "patch-level accuracy"),
-    ("patch_count_threshold", "patch-count threshold (image is moire when more than N patches are moire)"),
-    ("patch_count_probability_threshold", "patch-count per-patch probability threshold"),
-    ("patch_count_accuracy", "patch-count accuracy (whole image)"),
-    ("patch_count_precision", "patch-count precision (whole image)"),
-    ("patch_count_recall", "patch-count recall (whole image)"),
-    ("patch_count_f1", "patch-count F1 (whole image)"),
-    ("patch_count_num_images", "patch-count images evaluated"),
-    ("patch_count_num_patches", "patch-count patches evaluated"),
-    ("patch_count_patches_per_image", "patch-count patches per image"),
-    ("patch_count_mean_moire_patches_clean", "mean moire patches per clean image"),
-    ("patch_count_mean_moire_patches_moire", "mean moire patches per moire image"),
 )
 
 
@@ -113,7 +108,10 @@ def _history_rows(history: dict) -> list[list[str]]:
 
 def _metrics_rows(test_metrics: dict) -> list[list[str]]:
     rows: list[list[str]] = []
-    handled = {key for key, _label in TEST_METRIC_LABELS} | {"confusion_matrix", "counts", "patch_count_confusion_matrix"}
+    handled = (
+        {key for key, _label in TEST_METRIC_LABELS}
+        | {"confusion_matrix", "counts", "patch_confusion_matrix", "patch_counts", "image_confusion_matrix", "image_counts"}
+    )
     for key, label in TEST_METRIC_LABELS:
         if key in test_metrics:
             rows.append([f"<td>{escape(label)}</td>", _format_cell(value=test_metrics[key])])
@@ -163,13 +161,15 @@ def write_training_report(
     """Write the self-contained HTML report of one train_baseline.py run.
 
     Sections: run settings, the per-epoch history table, the best checkpoint,
-    the held-out test metrics with the probability-threshold confusion
-    matrix plus the whole-image patch-count criterion rows and confusion
-    matrix when test_metrics carries them (when the test stage ran) and the
-    run's PNG artifacts embedded as base64 data URIs, so the
-    single file renders offline with no external resources. history is
-    run_training's return dict (best_val_f1 / best_epoch included),
-    test_metrics the compute_binary_metrics output plus the extra keys
+    the held-out test evaluation split into the patch-level section
+    (evaluate_patches rows plus the per-window confusion matrix) and the
+    image-level section (evaluate_images rows plus the whole-image
+    confusion matrix) when test_metrics carries them (when the test stage
+    ran) and the run's PNG artifacts — the training curves and both
+    confusion matrices — embedded as base64 data URIs, so the single file
+    renders offline with no external resources. history is run_training's
+    return dict (best_val_f1 / best_epoch included), test_metrics the merged
+    evaluate_patches / evaluate_images output plus the extra keys
     train_baseline.py adds, images a list of (caption, path) pairs and notes
     free-text lines rendered as a closing notes section.
     """
@@ -201,20 +201,32 @@ def write_training_report(
         )
     )
     if test_metrics:
-        sections.append("<h2>Held-out test evaluation</h2>")
-        sections.append(_table_html(headers=["metric", "value"], rows=_metrics_rows(test_metrics=test_metrics)))
-        confusion_html = _confusion_matrix_html(confusion=test_metrics.get("confusion_matrix"))
-        if confusion_html:
-            sections.append("<h3>Confusion matrix (probability threshold)</h3>")
-            sections.append(confusion_html)
-        patch_count_confusion_html = _confusion_matrix_html(confusion=test_metrics.get("patch_count_confusion_matrix"))
-        if patch_count_confusion_html:
-            count_threshold = test_metrics.get("patch_count_threshold")
-            heading = "Confusion matrix (patch-count criterion)"
+        sections.append("<h2>Held-out test evaluation — patch level (evaluate_patches)</h2>")
+        patch_level_metrics = {
+            key: value
+            for key, value in test_metrics.items()
+            if key.startswith("patch_") or key == "checkpoint_epoch"
+        }
+        if patch_level_metrics:
+            sections.append(_table_html(headers=["metric", "value"], rows=_metrics_rows(test_metrics=patch_level_metrics)))
+        patch_confusion_html = _confusion_matrix_html(confusion=test_metrics.get("patch_confusion_matrix"))
+        if patch_confusion_html:
+            sections.append("<h3>Confusion matrix (per window, probability threshold)</h3>")
+            sections.append(patch_confusion_html)
+        sections.append("<h2>Held-out test evaluation — image level (evaluate_images)</h2>")
+        image_level_metrics = {key: value for key, value in test_metrics.items() if key.startswith("image_")}
+        if image_level_metrics:
+            sections.append(_table_html(headers=["metric", "value"], rows=_metrics_rows(test_metrics=image_level_metrics)))
+        else:
+            sections.append('<p class="note">image-level metrics not written — evaluate_images output missing</p>')
+        image_confusion_html = _confusion_matrix_html(confusion=test_metrics.get("image_confusion_matrix"))
+        if image_confusion_html:
+            count_threshold = test_metrics.get("image_count_threshold")
+            heading = "Confusion matrix (whole image, sliding-window criterion)"
             if count_threshold is not None:
-                heading += f" — image is moire when more than {count_threshold} patches are moire"
+                heading += f" — image is moire when more than {count_threshold} windows are moire"
             sections.append(f"<h3>{escape(heading)}</h3>")
-            sections.append(patch_count_confusion_html)
+            sections.append(image_confusion_html)
     else:
         sections.append('<p class="note">test evaluation skipped — no test source folders configured</p>')
     if images:

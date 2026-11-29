@@ -259,9 +259,10 @@ PIXEL_VALUE_MAX: float = 255.0
 IMAGE_COLOR_MODE: str = "RGB"
 
 # --- Transforms -------------------------------------------------------------------------
+# RandomResizedCrop(TRAIN_CROP_SIZE) is train-time augmentation only; every
+# evaluation stage (validation / test / evaluate.py) runs the sliding-window
+# patch grid via build_patch_eval_transform.
 TRAIN_CROP_SIZE: int = 224
-EVAL_RESIZE_SIZE: int = 256
-EVAL_CROP_SIZE: int = 224
 RANDOM_RESIZED_CROP_SCALE: tuple[float, float] = (0.6, 1.0)
 COLOR_JITTER_BRIGHTNESS: float = 0.2
 COLOR_JITTER_CONTRAST: float = 0.2
@@ -343,7 +344,8 @@ BEST_MODEL_FILENAME: str = "best_model.pt"
 HISTORY_FILENAME: str = "history.json"
 TRAINING_CURVES_FILENAME: str = "training_curves.png"
 TEST_METRICS_FILENAME: str = "test_metrics.json"
-CONFUSION_MATRIX_FILENAME: str = "confusion_matrix.png"
+PATCH_CONFUSION_MATRIX_FILENAME: str = "patch_confusion_matrix.png"
+IMAGE_CONFUSION_MATRIX_FILENAME: str = "image_confusion_matrix.png"
 PREVIEW_GRID_FILENAME: str = "preview_grid.png"
 PREVIEW_DRAWN_FILENAME: str = "preview_drawn.png"
 SYNTHESIS_MANIFEST_FILENAME: str = "moire_synthesis_params.json"
@@ -510,7 +512,7 @@ GROUP_GEOMETRIC_TRANSLATE_PERCENT_RANGE: tuple[float, float] = (0.0, 0.04)
 GROUP_GEOMETRIC_FILL_VALUE: float = 0.5
 DEFOCUS_IMAGE_BLUR_SIGMA_RANGE: tuple[float, float] = (0.3, 0.9)
 
-# --- Patch-based training pipeline (train_baseline.py --patches) -------------------------
+# --- Patch grid (train_baseline.py --patches training and every sliding-window evaluation) ---
 # Patch mode slices every image into a deterministic overlapping patch grid:
 # the image is resized to (PATCH_BASE_SIZE, PATCH_BASE_SIZE) first (a no-op for
 # the square 1024x1024 LCDMoire images, but it normalizes the field of view of
@@ -527,17 +529,14 @@ PATCH_BASE_SIZE: int = 1024
 # ceil(batch_size / patches_per_image) so every source image of one batch
 # stays cached on the full-grid evaluation passes.
 PATCH_BASE_CACHE_SIZE: int = 2
-# Cap on validation patches per val image: evenly spaced row-major grid picks
-# (deterministic, no augmentation); 0 disables the cap. Training always uses
-# the full per-image grid.
-VAL_PATCHES_PER_IMAGE: int = 4
 # Whole-image patch-count criterion: an image counts as moire when MORE THAN
 # PATCH_MOIRE_COUNT_THRESHOLD of its per-image grid patches are individually
 # predicted moire (each patch at the CLASSIFICATION_THRESHOLD probability
 # midline) — with the defaults "more than 20 of the 81 patches" of the
-# 1024x1024 base image. The post-training test evaluation in
-# train_baseline.py / evaluate.py reports whole-image accuracy / precision /
-# recall / F1 under this rule; --patch-count-threshold overrides it per run.
+# 1024x1024 base image. evaluate_images (per-epoch validation aggregation
+# aside, the post-training test stage of train_baseline.py and evaluate.py)
+# reports whole-image accuracy / precision / recall / F1 under this rule;
+# --patch-count-threshold overrides it per run.
 PATCH_MOIRE_COUNT_THRESHOLD: int = 20
 PATCH_OUTPUT_DIR: Path = REPO_ROOT / "results" / "baseline_resnet18_patches"
 TRAINING_REPORT_FILENAME: str = "training_report.html"

@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Implementation plan: decode-once base cache for patch_moire_dataset</title>
+<style>
+body{font-family:system-ui,"Segoe UI",sans-serif;margin:24px auto;max-width:980px;padding:0 16px;color:#1b1b1b;background:#fafafa;line-height:1.45}
+h1{font-size:22px;margin-bottom:2px}h2{font-size:17px;border-bottom:2px solid #2e7d32;padding-bottom:4px;margin-top:26px}
+h3{font-size:14.5px;margin-bottom:4px}
+code{font-family:Consolas,monospace;background:#f0f0f0;padding:1px 4px;font-size:12.5px}
+pre{font-family:Consolas,monospace;background:#f0f0f0;padding:8px 10px;overflow-x:auto;font-size:12.5px}
+table{border-collapse:collapse;font-size:13px;margin:8px 0}th,td{border:1px solid #ccc;padding:4px 8px;text-align:left}th{background:#eee}
+.node{border:1.5px solid #2e7d32;border-radius:6px;padding:6px 10px;background:#e8f5e9;font-size:12.5px;margin:4px 0}
+.hot{border-color:#c62828;background:#fdecea}
+.arrow{color:#555;text-align:center;font-size:14px;margin:2px 0}
+.ok{color:#1b5e20;font-weight:600}.no{color:#c62828;font-weight:600}.meta{color:#555;font-size:12.5px}
+ul{margin:6px 0}li{margin:3px 0}
+</style>
+</head>
+<body>
+<h1>Implementation plan: "decode once, crop 81 times" &mdash; per-worker base cache in <code>patch_moire_dataset</code></h1>
+<p class="meta">Spatial-Moire-Effect-Detection &middot; 2026-11-28 &middot; companion to <code>docs/patch_count_pass_bottleneck.html</code> (this details its Fix 1) &middot; guide only: the change itself is intentionally not implemented</p>
+
+<h2>1. Goal and hard guarantees</h2>
+<ul>
+<li><b>Goal</b>: every source image is decoded and resized to its 1024&times;1024 base <b>once per DataLoader worker</b>; all of its grid patches are cropped from that cached base &mdash; instead of re-decoding the full image once <i>per patch</i> (81&times; redundant today: the 9&times;9 grid = 81 patches per image, config.py:519-521).</li>
+<li><b>Bit-identical outputs</b>: the same <code>Image.open &rarr; convert &rarr; resize &rarr; crop</code> operations in the same order on the same bytes; only the repetition is removed. Every tensor, probability, metric and JSON field stays exactly the same.</li>
+<li><b>No API / pipeline changes</b>: <code>build_patch_entries</code>, <code>image_index</code>, transforms, loaders, <code>evaluate</code>, aggregation, CLI flags &mdash; untouched. The three construction sites (<code>train_baseline.py:438</code> validation, <code>evaluate.py:138</code> patch pass, <code>evaluate.py:179</code> patch-count pass) do not change a single line; the win arrives through the dataset class.</li>
+<li><b>Bounded memory</b>: at most <code>base_cache_size</code> (default 2) decoded uint8 bases per worker &mdash; ~6 MiB per worker &mdash; independent of dataset size.</li>
+<li><b>Kill switch</b>: <code>base_cache_size=0</code> restores today's per-patch decode exactly (for A/B timing or bisection).</li>
+<li><b>Scope</b>: <code>src/spatial_moire/baseline/data.py</code> + one constant in <code>src/config.py</code> + one new check in <code>tests/test_patches.py</code>. Nothing else.</li>
+</ul>
+
+<h2>2. Before / after data flow</h2>
+<div class="node hot">per patch (today, 81&times; per image): open JPEG &rarr; decode full raster &rarr; convert RGB &rarr; resize 1024&times;1024 &rarr; <b>crop 224&sup2; and throw the rest away</b></div>
+<div class="arrow">&darr;</div>
+<div class="node">per image per worker (after): open &rarr; decode &rarr; convert &rarr; resize &rarr; <b>store base in the 2-entry cache</b></div>
+<div class="arrow">&darr;</div>
+<div class="node">per patch (after, ~80 of 81 fetches): <b>cache hit</b> &rarr; crop 224&sup2; (a copy of ~150 KB, microseconds)</div>
+<p class="meta">The decode/resize cost is paid 81&times; less; everything downstream (transform &rarr; ToTensor &rarr; Normalize &rarr; forward) is unchanged.</p>
+
+<h2>3. Where the hour goes &mdash; and where it goes after</h2>
+<table>
+<tr><th>Stage</th><th>Today (patch / patch-count pass: ~1,000 images &times; 81 patches)</th><th>After this fix</th></tr>
+<tr><td>decode + resize</td><td>81,024&times; (~40-50 ms each) &asymp; <b>~55-70 min</b></td><td>~1,000&times; &asymp; <b>~1-2 min</b></td></tr>
+<tr><td>crop 224&sup2;</td><td>81,024&times; (negligible)</td><td>same, still negligible</td></tr>
+<tr><td>model forward (ResNet-18, batch 64)</td><td>~3 min</td><td>~3 min (unchanged)</td></tr>
+<tr><td><b>total</b></td><td><b>~1 h</b></td><td><b>~3-6 min (&asymp;15-20&times;)</b></td></tr>
+</table>
+<p class="meta">Estimates consistent with <code>docs/patch_count_pass_bottleneck.html</code>; exact speedup depends on disk/CPU &mdash; the identity guarantee does not.</p>
+
+<h2>4. The code being changed (current state, verbatim)</h2>
+<p><code>src/spatial_moire/baseline/data.py</code> lines 206-220 &mdash; every call decodes + resizes the whole image, then keeps one 224&sup2; window:</p>
+<pre>def load_patch_image(sample: dict[str, Any], patch_size: int, base_size: int | None) -&gt; Image.Image:
+    image = Image.open(sample["path"]).convert(mode=IMAGE_COLOR_MODE)      # full decode, every patch
+    if base_size is not None and image.size != (base_size, base_size):
+        image = image.resize(size=(base_size, base_size), resample=Image.Resampling.BILINEAR)
+    left = int(sample["left"])
+    top = int(sample["top"])
+    return image.crop(box=(left, top, left + patch_size, top + patch_size))</pre>
+<p>Lines 273-278 &mdash; the dataset method that calls it once per entry (everything else in the class stays as-is):</p>
+<pre>    def __getitem__(self, index: int) -&gt; tuple[Any, int]:
+        sample = self.samples[index]
+        image = load_patch_image(sample=sample, patch_size=self.patch_size, base_size=self.base_size)
+        if self.transform is not None:
+            image = self.transform(image)
+        return image, int(sample["label"])</pre>
+<h2>5. Design decisions</h2>
+<ul>
+<li><b>Cache lives on the dataset instance</b> (<code>self._cache_order: list[str]</code> + <code>self._cache_bases: dict[str, Image.Image]</code>), created empty in <code>__init__</code>. DataLoader workers fork/spawn the dataset, so each worker gets its own private copy &mdash; <b>per-worker by construction, no locks</b> (workers are processes; the pin-memory thread never touches the dataset). Empty at spawn &rarr; no pickling cost on Windows spawn.</li>
+<li><b>Key = entry <code>"path"</code></b>. <code>base_size</code> / <code>patch_size</code> are fixed per dataset instance, so they need no part of the key; the label never affects pixels.</li>
+<li><b>FIFO eviction at 2 entries</b> (append on insert, <code>pop(0)</code> when over size). Deterministic and sufficient; an LRU move-to-end on hit is an optional one-liner but changes nothing for the grouped access pattern.</li>
+<li><b>Why exactly 2 entries suffices on the full-grid passes</b>: <code>build_patch_entries</code> (data.py:159-203) emits all patches of one source image <i>consecutively</i>; <code>EVAL_SHUFFLE=False</code> (config.py:308) and <code>for_validation</code> <code>shuffle=False</code> (train_baseline.py:289) walk indices in order; PyTorch's DataLoader hands <b>whole batches of consecutive indices</b> to workers round-robin. Both <code>evaluate.py</code> patch datasets use the full 81-patch grid, and <code>EVAL_BATCH_SIZE=64 &lt; 81</code> (config.py:306), so <b>one batch touches at most 2 source images</b> &mdash; a 2-entry cache covers every fetch of the current batch; misses drop to ~1-2 per 64 patches (&gt;97% hit rate).</li>
+<li><b>Capped validation is a partial win, by design</b>: <code>VAL_PATCHES_PER_IMAGE=4</code> (config.py:527) makes a 64-patch val batch span ~16 images, so a 2-entry cache cuts val decodes 4&times; (one decode + three hits per image) instead of 81&times;. Val is small; not worth a bigger cache.</li>
+<li><b>Sizing rule to respect</b>: <code>base_cache_size &ge; ceil(batch_size / patches_per_image)</code> keeps the hit rate maximal. If the batch size is later raised to 256 (suggested in the companion doc), set the constant to 4-5; that is why it is a config knob, not a hard-coded 2.</li>
+<li><b>Kill switch</b>: <code>base_cache_size=0</code> skips the dict entirely &mdash; behaviorally identical to today (same code path, zero cache writes).</li>
+<li><b>Shared decode helper</b>: extract <code>decode_base_image(path, base_size)</code> and call it from both the cache and <code>load_patch_image</code>, so the cached base is produced by <i>the same function</i> the per-patch path uses &mdash; one source of truth for the resize semantics. <code>load_patch_image</code>'s public contract is unchanged (still used as-is by <code>balanced_moire_dataset</code>, data.py:335).</li>
+<li><b>Out of scope by design</b>: <code>balanced_moire_dataset</code> (patch training, data.py:300-340) &mdash; its interleaved clean/moire pools shuffle images within batches, so a 2-entry cache gains little there; a follow-up would need a larger cache or a different strategy (see &sect;11).</li>
+</ul>
+
+<h2>6. Drop-in code sketch</h2>
+<h3>6a. <code>src/spatial_moire/baseline/data.py</code> &mdash; new module-level helper (replaces the first three lines of <code>load_patch_image</code>)</h3>
+<pre>def decode_base_image(path: str, base_size: int | None) -&gt; Image.Image:
+    """Decode one image file and normalize it to its base form.
+
+    Same operations and order the per-patch path always used (convert, then
+    optional bilinear base_size resize), so a cached base is byte-for-byte
+    what re-decoding would produce.
+    """
+    image = Image.open(path).convert(mode=IMAGE_COLOR_MODE)
+    if base_size is not None and image.size != (base_size, base_size):
+        image = image.resize(size=(base_size, base_size), resample=Image.Resampling.BILINEAR)
+    return image
+
+
+def load_patch_image(sample: dict[str, Any], patch_size: int, base_size: int | None) -&gt; Image.Image:
+    """(docstring unchanged) - one decode per call; the dataset-level cache reuses this helper."""
+    image = decode_base_image(path=sample["path"], base_size=base_size)
+    left = int(sample["left"])
+    top = int(sample["top"])
+    return image.crop(box=(left, top, left + patch_size, top + patch_size))</pre>
+
+<h3>6b. <code>patch_moire_dataset</code> &mdash; add one <code>__init__</code> parameter, two attributes, one method; rewrite <code>__getitem__</code></h3>
+<pre>    def __init__(
+        self,
+        samples: list[dict[str, Any]],
+        transform: transforms.Compose | None = None,
+        patch_size: int = PATCH_SIZE,
+        patch_stride: int = PATCH_STRIDE,
+        patches_per_image: int | None = None,
+        base_size: int | None = PATCH_BASE_SIZE,
+        base_cache_size: int = PATCH_BASE_CACHE_SIZE,
+    ) -&gt; None:
+        # ... existing build_patch_entries / super().__init__ / attribute assignments unchanged ...
+        self.base_cache_size = max(0, int(base_cache_size))
+        self._cache_order: list[str] = []
+        self._cache_bases: dict[str, Image.Image] = {}
+
+    def _cached_base(self, path: str) -&gt; Image.Image:
+        """Return the decoded base for path, filling the bounded per-worker cache on miss."""
+        base = self._cache_bases.get(path)
+        if base is None:
+            base = decode_base_image(path=path, base_size=self.base_size)
+            if self.base_cache_size:
+                self._cache_bases[path] = base
+                self._cache_order.append(path)
+                if len(self._cache_order) &gt; self.base_cache_size:
+                    self._cache_bases.pop(self._cache_order.pop(0), None)
+        return base
+
+    def __getitem__(self, index: int) -&gt; tuple[Any, int]:
+        sample = self.samples[index]
+        left = int(sample["left"])
+        top = int(sample["top"])
+        image = self._cached_base(path=sample["path"]).crop(
+            box=(left, top, left + self.patch_size, top + self.patch_size)
+        )
+        if self.transform is not None:
+            image = self.transform(image)
+        return image, int(sample["label"])</pre>
+<p class="meta">Extend the class docstring with one paragraph: "fetches crop from a bounded per-worker cache of decoded base images (base_cache_size entries, FIFO; 0 disables) - pixel-identical to re-decoding per patch." Note <code>base_size=None</code> (native-size mode, tests only) works unchanged: the cache then holds native-size images.</p>
+
+<h3>6c. <code>src/config.py</code> &mdash; one constant in the patch section (next to <code>PATCH_BASE_SIZE</code>, config.py:523)</h3>
+<pre>PATCH_BASE_CACHE_SIZE: int = 2  # decoded base images kept per DataLoader worker in patch_moire_dataset; 0 disables the cache</pre>
+
+<h2>7. Why the results are bit-identical (the correctness argument)</h2>
+<ul>
+<li><b>Same operations, same order, same input bytes</b>: the base is produced by the extracted helper &mdash; the identical <code>open/convert/resize</code> sequence <code>load_patch_image</code> always ran. Caching only removes re-execution; it never changes the computation.</li>
+<li><b>Decode and bilinear resize are deterministic</b> for fixed input bytes and Pillow version, so cache-hit bytes == re-decoded bytes by construction.</li>
+<li><b>No aliasing / no mutation</b>: PIL's <code>crop()</code> copies pixels into a fresh image, <code>resize()</code> / <code>convert()</code> return new images, and <code>ToTensor</code> / Normalize copy again &mdash; the cached base is read-only in practice; transforms operate on the cropped copy and can never corrupt later fetches.</li>
+<li><b>No shared mutable state across workers</b>: each worker owns its dataset copy; within a worker, <code>__getitem__</code> is single-threaded.</li>
+<li><b>Strictly more deterministic than today</b>: if a file changed mid-pass, today's 81 fetches could see different pixels; the cache freezes the first read.</li>
+<li><b>Aggregation untouched</b>: entry order, <code>image_index</code> and <code>EVAL_SHUFFLE=False</code> are unchanged, so <code>aggregate_group_predictions</code> / <code>aggregate_group_patch_counts</code> receive exactly the same per-patch stream.</li>
+</ul>
+<h2>8. Test additions &mdash; <code>tests/test_patches.py</code></h2>
+<p>New check (registered in <code>main()</code> after <code>check_patch_dataset_fetch()</code>), following the file's plain-assert + print style; it A/B-compares the cached dataset against <code>base_cache_size=0</code> entry-by-entry on real temp files:</p>
+<pre>def check_patch_base_cache() -&gt; None:
+    with tempfile.TemporaryDirectory() as directory:
+        paths = []
+        for name in ("a.png", "b.png", "c.png"):
+            image_path = Path(directory) / name
+            gradient_image(width=200, height=150).save(fp=image_path, format="PNG")
+            paths.append(str(image_path))
+        samples = [{"path": path, "label": index % 2} for index, path in enumerate(paths)]
+        cached = patch_moire_dataset(samples=samples, transform=None, patch_size=32, patch_stride=32, base_size=64)
+        uncached = patch_moire_dataset(
+            samples=samples, transform=None, patch_size=32, patch_stride=32, base_size=64, base_cache_size=0
+        )
+        assert len(cached) == len(uncached), "the cache must not change the entry count"
+        for index in range(len(cached)):
+            cached_patch, cached_label = cached[index]
+            uncached_patch, uncached_label = uncached[index]
+            assert cached_patch.tobytes() == uncached_patch.tobytes(), "cached fetch must be pixel-identical to re-decoding"
+            assert cached_label == uncached_label, "labels must be unaffected by the cache"
+        first_patch = cached[0][0]
+        assert first_patch.tobytes() == cached[0][0].tobytes(), "repeated fetches must stay deterministic"
+        assert len(cached._cache_bases) &lt;= 2, "the cache must stay bounded at base_cache_size entries"
+        assert paths[0] not in cached._cache_bases, "the oldest base must be evicted (FIFO)"
+        assert paths[2] in cached._cache_bases, "the newest base must still be cached"
+    print("ok: base cache yields pixel-identical patches and stays bounded at 2 decoded bases")</pre>
+<p class="meta">The existing <code>check_patch_dataset_fetch</code> (double-fetch determinism, distinct grid positions) keeps passing unchanged &mdash; its second fetch simply becomes a cache hit. The peek at <code>_cache_bases</code> is acceptable for a sanity check (the suite already inspects <code>dataset.image_index</code>); alternatively expose a read-only <code>cached_base_count</code> property.</p>
+
+<h2>9. Verification checklist (run in the project venv)</h2>
+<ol>
+<li><code>python tests/test_patches.py</code> &mdash; every line must print <span class="ok">ok:</span>, including the new cache check.</li>
+<li>Ad-hoc A/B timing over a few real images (not committed): build the dataset twice with <code>base_cache_size=0</code> and <code>2</code>, iterate all entries, compare <code>time.perf_counter()</code> &mdash; expect the decode-dominated gap (essentially the 81&times; factor on real multi-megapixel files; near-parity on tiny test PNGs, which is expected and fine).</li>
+<li>Optional end-to-end identity proof: temporarily set <code>PATCH_BASE_CACHE_SIZE = 0</code> in config, run <code>python src/evaluate.py ... --patches</code> on a subset, save the metrics JSON; restore <code>2</code>, re-run, diff &mdash; all model/metric fields must be identical (timing-derived fields aside).</li>
+<li><code>python src/train_baseline.py ... --patches</code> short smoke run &mdash; patch validation line and metrics unchanged; watch the epoch wall-clock drop accordingly.</li>
+</ol>
+
+<h2>10. Memory budget</h2>
+<ul>
+<li>One base: 1024&times;1024&times;3 uint8 = 3,145,728 B &asymp; 3.0 MiB. Two entries &asymp; 6 MiB per worker; 4 eval workers &asymp; 24 MiB &mdash; noise next to the model and batch tensors.</li>
+<li><code>base_size=None</code> mode caches native-size images (tests use 200&times;150 &rarr; trivial; a real full-resolution file would be larger) &mdash; still bounded at 2 entries; set <code>PATCH_BASE_CACHE_SIZE=0</code> if that mode is ever pointed at huge files.</li>
+<li><code>VAL_PERSISTENT_WORKERS=True</code> (config.py:275) keeps worker processes (and their caches) alive across epochs &mdash; but with <code>VAL_PATCHES_PER_IMAGE=4</code> a 2-entry cache thrashes between epochs, so capped val still decodes ~1&times; per image per epoch (4&times; fewer than today's 4&times;). The full-grid passes run once per process and pay one decode per image, period.</li>
+</ul>
+
+<h2>11. Risks, edge cases, rejected alternatives</h2>
+<ul>
+<li><b>Batch-size coupling</b>: the constant must satisfy <code>base_cache_size &ge; ceil(batch_size / patches_per_image)</code>; the config knob exists precisely so raising <code>EVAL_BATCH_SIZE</code> to 256 (companion doc) can raise it to 4-5 in the same commit.</li>
+<li><b>File mutated mid-run</b>: the cache freezes the first read &mdash; strictly more deterministic than today; not a regression.</li>
+<li><span class="no">Rejected: <code>Image.draft()</code> / JPEG reduced-size decode</span> &mdash; approximates the downscale, <i>not</i> bit-identical to the current bilinear resize; violates the core guarantee.</li>
+<li><span class="no">Rejected: <code>functools.lru_cache</code> on a module-level decode function</span> &mdash; process-global hidden state, shared across datasets, awkward to bound/reset per worker; explicit per-instance state matches the project's style and testability.</li>
+<li><span class="no">Rejected: pre-materializing resized bases to disk</span> &mdash; changes artifacts and the pipeline; only worth it if many repeated runs justify a data-prep stage.</li>
+<li><span class="no">Rejected: a per-image grouped dataset (iterate images, batch all crops)</span> &mdash; a much larger refactor of loaders, <code>evaluate</code> and aggregation for little extra gain over this fix.</li>
+<li><b>Follow-up (out of scope)</b>: extend the cache to <code>balanced_moire_dataset</code>'s patch training mode &mdash; its interleaved clean/moire pools reshuffle images within batches, so it needs a larger cache or a per-epoch strategy; measure before touching it.</li>
+</ul>
+
+<h2>12. Files touched and effort</h2>
+<table>
+<tr><th>File</th><th>Change</th><th>Size</th></tr>
+<tr><td><code>src/spatial_moire/baseline/data.py</code></td><td>extract <code>decode_base_image</code>; add cache parameter/attributes/method; rewrite <code>patch_moire_dataset.__getitem__</code></td><td>~40-50 lines</td></tr>
+<tr><td><code>src/config.py</code></td><td>add <code>PATCH_BASE_CACHE_SIZE: int = 2</code> next to <code>PATCH_BASE_SIZE</code></td><td>1 line</td></tr>
+<tr><td><code>tests/test_patches.py</code></td><td>add <code>check_patch_base_cache()</code> + register in <code>main()</code></td><td>~30 lines</td></tr>
+</table>
+<p><b>Estimated effort</b>: 30-45 minutes including running the test suite and an A/B smoke check. <b>Expected effect</b>: patch-evaluation / patch-count passes drop from ~1 h to ~3-6 min with bit-identical metrics; zero behavior change anywhere else.</p>
+</body>
+</html>

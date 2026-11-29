@@ -20,6 +20,7 @@ from config import (
     CLASSIFICATION_REPORT_DIGITS,
     CLASSIFICATION_THRESHOLD,
     CLASS_NAMES,
+    CLEAN_LABEL,
     CONFUSION_MATRIX_ANNOTATION_FONTSIZE,
     CONFUSION_MATRIX_FIGSIZE,
     JSON_ENCODING,
@@ -37,23 +38,18 @@ matplotlib.use(MATPLOTLIB_BACKEND)
 import matplotlib.pyplot as plt  # noqa: E402
 
 
-def compute_binary_metrics(
-    labels: np.ndarray,
-    probabilities: np.ndarray,
-    threshold: float = CLASSIFICATION_THRESHOLD,
-    strict: bool = False,
-) -> dict:
-    """Binary accuracy / precision / recall / F1 at one decision threshold.
+def _binary_metrics_from_predictions(labels: np.ndarray, predictions: np.ndarray) -> dict:
+    """Confusion counts (TP / FP / FN / TN) plus accuracy / precision / recall / F1.
 
-    The decision rule is probability >= threshold, or probability > threshold
-    with strict=True — the whole-image patch-count criterion decides "more
-    than threshold moire patches" and needs the strict comparison.
+    predictions are hard class labels (CLEAN_LABEL / MOIRE_LABEL); the
+    confusion matrix follows CLASSIFICATION_LABELS order, so counts["tp"] is
+    predicted moire on true moire, counts["fp"] predicted moire on true
+    clean, counts["fn"] predicted clean on true moire and counts["tn"]
+    predicted clean on true clean.
     """
-    predictions = (probabilities > threshold if strict else probabilities >= threshold).astype(dtype=np.int64)
     matrix = confusion_matrix(y_true=labels, y_pred=predictions, labels=CLASSIFICATION_LABELS)
     tn, fp, fn, tp = (int(value) for value in matrix.ravel())
-    metrics = {
-        "threshold": threshold,
+    return {
         "num_samples": int(labels.size),
         "accuracy": float(accuracy_score(y_true=labels, y_pred=predictions)),
         "precision": float(precision_score(y_true=labels, y_pred=predictions, zero_division=0)),
@@ -66,6 +62,23 @@ def compute_binary_metrics(
         },
         "counts": {"tn": tn, "fp": fp, "fn": fn, "tp": tp},
     }
+
+
+def compute_binary_metrics(
+    labels: np.ndarray,
+    probabilities: np.ndarray,
+    threshold: float = CLASSIFICATION_THRESHOLD,
+    strict: bool = False,
+) -> dict:
+    """Binary accuracy / precision / recall / F1 at one decision threshold.
+
+    The decision rule is probability >= threshold, or probability > threshold
+    with strict=True — the whole-image window-count criterion decides "more
+    than threshold moire windows" and needs the strict comparison.
+    """
+    predictions = (probabilities > threshold if strict else probabilities >= threshold).astype(dtype=np.int64)
+    metrics = _binary_metrics_from_predictions(labels=labels, predictions=predictions)
+    metrics["threshold"] = threshold
     if np.unique(ar=labels).size == 2:
         metrics["roc_auc"] = float(roc_auc_score(y_true=labels, y_score=probabilities))
     return metrics
@@ -92,8 +105,9 @@ def plot_confusion_matrix(
     probabilities: np.ndarray,
     output_path: Path,
     threshold: float = CLASSIFICATION_THRESHOLD,
+    strict: bool = False,
 ) -> None:
-    predictions = (probabilities >= threshold).astype(dtype=np.int64)
+    predictions = (probabilities > threshold if strict else probabilities >= threshold).astype(dtype=np.int64)
     matrix = confusion_matrix(y_true=labels, y_pred=predictions, labels=CLASSIFICATION_LABELS)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure, axis = plt.subplots(figsize=CONFUSION_MATRIX_FIGSIZE)
@@ -157,54 +171,34 @@ def plot_training_history(history: dict, output_path: Path) -> None:
 def save_metrics_json(metrics: dict, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(data=json.dumps(metrics, indent=JSON_INDENT), encoding=JSON_ENCODING)
-
-
-def aggregate_group_predictions(stats: dict, image_index: np.ndarray) -> dict:
-    """Average one evaluation pass's per-patch predictions into per-image decisions.
+def _group_patches_by_image(stats: dict, image_index: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Validate one patch pass's alignment and group it by source image.
 
     stats is the dict engine.evaluate returns — per-patch "labels" /
-    "probabilities" in loader order — and image_index is the patch dataset's
-    image_index array aligning entry order with the source samples, so the
-    caller must have evaluated in sequential fetch order (shuffle=False, the
-    for_validation / for_evaluation wiring). Patches of one image share their
-    source label, so the per-image probability is the mean of the image's patch
-    probabilities and the per-image label the shared source label: the decision
-    moves back onto whole images. The returned dict keeps engine.evaluate's
-    shape — "loss" stays the patch-level mean BCE, "accuracy" is recomputed per
-    image at the 0.5 probability midline, "labels" / "probabilities" are per
-    image — and adds "num_images", "num_patches" and "group_counts". Raises
-    ValueError when the arrays disagree in length or when patches of one image
-    carry conflicting labels.
+    "probabilities" in loader order — and image_index the patch dataset's
+    alignment array, so the caller must have evaluated in sequential fetch
+    order (shuffle=False). Returns (image_labels, inverse, image_ids,
+    probabilities): inverse maps every patch position to its image position
+    in image_ids order and image_labels holds each image's shared source
+    label. Raises ValueError when the arrays disagree in length or when
+    patches of one image carry conflicting labels.
     """
-    probabilities = np.asarray(stats["probabilities"], dtype=np.float64)
-    labels = np.asarray(stats["labels"], dtype=np.int64)
-    index = np.asarray(image_index, dtype=np.int64)
+    probabilities = np.asarray(a=stats["probabilities"], dtype=np.float64)
+    labels = np.asarray(a=stats["labels"], dtype=np.int64)
+    index = np.asarray(a=image_index, dtype=np.int64)
     if labels.size != index.size or probabilities.size != index.size:
         raise ValueError(
             f"stats holds {labels.size} labels / {probabilities.size} probabilities but image_index has "
             f"{index.size} entries — every evaluated patch needs all three"
         )
     image_ids, inverse = np.unique(ar=index, return_inverse=True)
-    group_counts = np.bincount(inverse).astype(dtype=np.int64)
-    image_probabilities = np.asarray(
-        np.bincount(inverse, weights=probabilities) / group_counts, dtype=np.float64
-    )
     image_labels = np.zeros(shape=image_ids.size, dtype=np.int64)
     image_labels[inverse] = labels
     if np.any(image_labels[inverse] != labels):
         raise ValueError(
             "patches of one image carry conflicting labels — the label must come from the image's class pool"
         )
-    predictions = (image_probabilities >= CLASSIFICATION_THRESHOLD).astype(dtype=np.int64)
-    return {
-        "loss": stats.get("loss"),
-        "accuracy": float(np.mean(a=predictions == image_labels)) if image_ids.size else 0.0,
-        "labels": image_labels,
-        "probabilities": image_probabilities,
-        "num_images": int(image_ids.size),
-        "num_patches": int(index.size),
-        "group_counts": group_counts,
-    }
+    return image_labels, inverse, image_ids, probabilities
 
 
 def aggregate_group_patch_counts(
@@ -214,95 +208,144 @@ def aggregate_group_patch_counts(
 ) -> dict:
     """Count one evaluation pass's per-patch moire predictions per image.
 
-    stats is the dict engine.evaluate returns — per-patch "labels" /
-    "probabilities" in loader order — and image_index is the patch dataset's
-    image_index array aligning entry order with the source samples, so the
-    caller must have evaluated in sequential fetch order (shuffle=False, the
-    for_validation / for_evaluation wiring). A patch counts as moire when its
-    probability is at least probability_threshold; patches of one image share
-    their source label, so the value under "probabilities" is the image's
-    moire patch count and the value under "labels" the shared source label.
-    Feed the counts into compute_binary_metrics with strict=True to decide
-    whole images by "more than N moire patches". Raises ValueError when the
-    arrays disagree in length or when patches of one image carry conflicting
-    labels.
+    A patch counts as moire when its probability is at least
+    probability_threshold; patches of one image share their source label, so
+    the value under "probabilities" is the image's moire window count and the
+    value under "labels" the shared source label. Feed the counts into
+    compute_binary_metrics with strict=True to decide whole images by "more
+    than N moire windows".
     """
-    probabilities = np.asarray(stats["probabilities"], dtype=np.float64)
-    labels = np.asarray(stats["labels"], dtype=np.int64)
-    index = np.asarray(image_index, dtype=np.int64)
-    if labels.size != index.size or probabilities.size != index.size:
-        raise ValueError(
-            f"stats holds {labels.size} labels / {probabilities.size} probabilities but image_index has "
-            f"{index.size} entries — every evaluated patch needs all three"
-        )
-    image_ids, inverse = np.unique(ar=index, return_inverse=True)
+    image_labels, inverse, image_ids, probabilities = _group_patches_by_image(
+        stats=stats,
+        image_index=image_index,
+    )
     group_counts = np.bincount(inverse).astype(dtype=np.int64)
     moire_patches = (probabilities >= probability_threshold).astype(dtype=np.float64)
-    image_counts = np.asarray(np.bincount(inverse, weights=moire_patches), dtype=np.float64)
-    image_labels = np.zeros(shape=image_ids.size, dtype=np.int64)
-    image_labels[inverse] = labels
-    if np.any(image_labels[inverse] != labels):
-        raise ValueError(
-            "patches of one image carry conflicting labels — the label must come from the image's class pool"
-        )
+    image_counts = np.asarray(a=np.bincount(inverse, weights=moire_patches), dtype=np.float64)
     return {
         "labels": image_labels,
         "probabilities": image_counts,
         "num_images": int(image_ids.size),
-        "num_patches": int(index.size),
+        "num_patches": int(inverse.size),
         "group_counts": group_counts,
         "probability_threshold": float(probability_threshold),
     }
 
 
-def whole_image_patch_count_metrics(
+def get_image_type(
+    patch_probabilities: np.ndarray,
+    probability_threshold: float = CLASSIFICATION_THRESHOLD,
+    count_threshold: int = PATCH_MOIRE_COUNT_THRESHOLD,
+) -> int:
+    """Whole-image verdict from one image's sliding-window patch probabilities.
+
+    Implements the design spec's get_image_type: walk the image's sliding
+    window patches, count the ones individually predicted moire
+    (probability >= probability_threshold) and return MOIRE_LABEL as soon as
+    the count exceeds count_threshold (early exit — an image is moire when
+    MORE THAN count_threshold of its windows are moire); otherwise return
+    CLEAN_LABEL.
+    """
+    moire_windows = 0
+    for probability in np.asarray(a=patch_probabilities, dtype=np.float64):
+        if probability >= probability_threshold:
+            moire_windows += 1
+            if moire_windows > count_threshold:
+                return MOIRE_LABEL
+    return CLEAN_LABEL
+
+
+def evaluate_patches(stats: dict, threshold: float = CLASSIFICATION_THRESHOLD) -> dict:
+    """Patch-level evaluation over every sliding-window patch of every image.
+
+    Implements the design spec's evaluate_patches — also the per-epoch
+    validation protocol: no window or patch selection, every patch of every
+    image counts. stats is engine.evaluate's per-patch output; a patch is
+    predicted moire when its probability is at least threshold, and the flat
+    patch_* dict holds the patch-level TP / FP / FN / TN counts, accuracy /
+    precision / recall / F1, the confusion matrix, the mean patch BCE
+    ("patch_loss" when stats carries one) and the patch count, ready to merge
+    into the test metrics dict.
+    """
+    labels = np.asarray(a=stats["labels"], dtype=np.int64)
+    probabilities = np.asarray(a=stats["probabilities"], dtype=np.float64)
+    binary_metrics = compute_binary_metrics(labels=labels, probabilities=probabilities, threshold=threshold)
+    metrics = {
+        "patch_threshold": binary_metrics["threshold"],
+        "patch_num_samples": binary_metrics["num_samples"],
+        "patch_accuracy": binary_metrics["accuracy"],
+        "patch_precision": binary_metrics["precision"],
+        "patch_recall": binary_metrics["recall"],
+        "patch_f1": binary_metrics["f1"],
+        "patch_confusion_matrix": binary_metrics["confusion_matrix"],
+        "patch_counts": binary_metrics["counts"],
+    }
+    if "roc_auc" in binary_metrics:
+        metrics["patch_roc_auc"] = binary_metrics["roc_auc"]
+    if stats.get("loss") is not None:
+        metrics["patch_loss"] = stats["loss"]
+    return metrics
+
+
+def evaluate_images(
     stats: dict,
     image_index: np.ndarray,
     count_threshold: int = PATCH_MOIRE_COUNT_THRESHOLD,
     probability_threshold: float = CLASSIFICATION_THRESHOLD,
 ) -> tuple[dict, dict]:
-    """Whole-image patch-count criterion metrics from one patch evaluation pass.
+    """Whole-image evaluation: per-image sliding-window decisions via get_image_type.
 
-    stats is engine.evaluate's per-patch output in sequential fetch order and
-    image_index the patch dataset's alignment array; an image counts as moire
-    when MORE THAN count_threshold of its grid patches are individually
-    predicted moire (per-patch probability at least probability_threshold).
-    Returns (count_stats, metrics): count_stats holds the per-image "labels"
-    and moire patch counts ("probabilities") for per-class reporting, metrics
-    a flat patch_count_* dict — the criterion's accuracy / precision / recall
-    / F1 over whole images, the confusion matrix, both thresholds, the image
-    and patch counts, and the mean moire patch count per true class — ready
-    to merge into the primary test metrics dict.
+    Implements the design spec's evaluate_images: every image is judged by
+    get_image_type over its own sliding-window patches — moire when more than
+    count_threshold of its windows are individually moire (probability >=
+    probability_threshold) — and the image-level TP / FP / FN / TN counts and
+    accuracy / precision / recall / F1 land in the flat image_* dict ready to
+    merge into the test metrics dict. stats is engine.evaluate's per-patch
+    output in sequential fetch order, image_index the patch dataset's
+    alignment array. Returns (image_stats, metrics): image_stats holds the
+    per-image "labels", moire window counts ("probabilities", for the strict
+    classification report), hard "predictions" and the image / patch counts.
     """
-    count_stats = aggregate_group_patch_counts(
+    image_labels, inverse, image_ids, probabilities = _group_patches_by_image(
         stats=stats,
         image_index=image_index,
-        probability_threshold=probability_threshold,
     )
-    binary_metrics = compute_binary_metrics(
-        labels=count_stats["labels"],
-        probabilities=count_stats["probabilities"],
-        threshold=count_threshold,
-        strict=True,
-    )
-    labels = count_stats["labels"]
-    counts = count_stats["probabilities"]
+    image_predictions = np.zeros(shape=image_ids.size, dtype=np.int64)
+    image_counts = np.zeros(shape=image_ids.size, dtype=np.float64)
+    for image_position in range(image_ids.size):
+        window_probabilities = probabilities[inverse == image_position]
+        image_predictions[image_position] = get_image_type(
+            patch_probabilities=window_probabilities,
+            probability_threshold=probability_threshold,
+            count_threshold=count_threshold,
+        )
+        image_counts[image_position] = float(np.count_nonzero(a=window_probabilities >= probability_threshold))
+    prediction_metrics = _binary_metrics_from_predictions(labels=image_labels, predictions=image_predictions)
     metrics = {
-        "patch_count_threshold": int(count_threshold),
-        "patch_count_probability_threshold": float(probability_threshold),
-        "patch_count_accuracy": binary_metrics["accuracy"],
-        "patch_count_precision": binary_metrics["precision"],
-        "patch_count_recall": binary_metrics["recall"],
-        "patch_count_f1": binary_metrics["f1"],
-        "patch_count_confusion_matrix": binary_metrics["confusion_matrix"],
-        "patch_count_num_images": int(count_stats["num_images"]),
-        "patch_count_num_patches": int(count_stats["num_patches"]),
-        "patch_count_patches_per_image": int(count_stats["num_patches"]) // max(int(count_stats["num_images"]), 1),
+        "image_count_threshold": int(count_threshold),
+        "image_probability_threshold": float(probability_threshold),
+        "image_num_samples": prediction_metrics["num_samples"],
+        "image_accuracy": prediction_metrics["accuracy"],
+        "image_precision": prediction_metrics["precision"],
+        "image_recall": prediction_metrics["recall"],
+        "image_f1": prediction_metrics["f1"],
+        "image_confusion_matrix": prediction_metrics["confusion_matrix"],
+        "image_counts": prediction_metrics["counts"],
+        "image_num_patches": int(inverse.size),
+        "image_patches_per_image": int(inverse.size) // max(int(image_ids.size), 1),
     }
-    moire_mask = labels == MOIRE_LABEL
+    moire_mask = image_labels == MOIRE_LABEL
     clean_mask = ~moire_mask
     if clean_mask.any():
-        metrics["patch_count_mean_moire_patches_clean"] = float(np.mean(a=counts[clean_mask]))
+        metrics["image_mean_moire_windows_clean"] = float(np.mean(a=image_counts[clean_mask]))
     if moire_mask.any():
-        metrics["patch_count_mean_moire_patches_moire"] = float(np.mean(a=counts[moire_mask]))
-    return count_stats, metrics
+        metrics["image_mean_moire_windows_moire"] = float(np.mean(a=image_counts[moire_mask]))
+    image_stats = {
+        "labels": image_labels,
+        "probabilities": image_counts,
+        "predictions": image_predictions,
+        "num_images": int(image_ids.size),
+        "num_patches": int(inverse.size),
+        "group_counts": np.bincount(inverse).astype(dtype=np.int64),
+    }
+    return image_stats, metrics

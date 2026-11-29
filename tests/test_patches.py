@@ -16,11 +16,12 @@ if str(SRC_ROOT) not in sys.path:
 
 from config import (  # noqa: E402
     CLASSIFICATION_THRESHOLD,
+    CLEAN_LABEL,
+    MOIRE_LABEL,
     PATCH_BASE_SIZE,
     PATCH_MOIRE_COUNT_THRESHOLD,
     PATCH_SIZE,
     PATCH_STRIDE,
-    VAL_PATCHES_PER_IMAGE,
 )
 from spatial_moire.baseline.data import (  # noqa: E402
     build_patch_entries,
@@ -31,8 +32,9 @@ from spatial_moire.baseline.data import (  # noqa: E402
 )
 from spatial_moire.baseline.metrics import (  # noqa: E402
     aggregate_group_patch_counts,
-    aggregate_group_predictions,
-    whole_image_patch_count_metrics,
+    evaluate_images,
+    evaluate_patches,
+    get_image_type,
 )
 from spatial_moire.baseline.report import write_training_report  # noqa: E402
 
@@ -89,17 +91,6 @@ def check_build_patch_entries() -> None:
         assert entry["path"] == sample["path"] and entry["label"] == sample["label"], "entries must copy path and label"
         assert {"path", "label", "left", "top"} <= set(entry), "every entry must name its patch origin"
 
-    capped_entries, capped_index = build_patch_entries(samples=samples, patches_per_image=10)
-    assert len(capped_entries) == 30 and capped_index.tolist() == [0] * 10 + [1] * 10 + [2] * 10, (
-        "patches_per_image must cap every image to the same deterministic count"
-    )
-    first_image = capped_entries[:10]
-    assert first_image[0]["left"] == 0 and first_image[0]["top"] == 0, "the capped subset must keep the first grid patch"
-    assert (first_image[-1]["left"], first_image[-1]["top"]) == full_grid[-1], "the capped subset must keep the last grid patch"
-    origins = [(entry["left"], entry["top"]) for entry in first_image]
-    assert origins == sorted(origins) and len(set(origins)) == 10, "capped origins must be evenly spaced, unique and row-major"
-    assert all(origin in full_grid for origin in origins), "capped origins must be a subset of the full grid"
-
     uncapped_entries, _ = build_patch_entries(samples=samples, patches_per_image=0)
     assert len(uncapped_entries) == len(entries), "patches_per_image <= 0 must keep the full grid"
 
@@ -115,7 +106,7 @@ def check_build_patch_entries() -> None:
         assert len(native_entries) == 3 * 2 and native_index.tolist() == [0] * 6, (
             "base_size None must grid the native 100x64 size as a 3x2 grid"
         )
-    print("ok: entries expand per-image grids, image_index groups by source, caps keep evenly spaced positions")
+    print("ok: entries expand per-image grids and image_index groups every patch by its source")
 
 
 def check_patch_dataset_fetch() -> None:
@@ -187,52 +178,71 @@ def check_patch_base_cache() -> None:
     print("ok: base cache yields pixel-identical patches and stays bounded at 2 decoded bases")
 
 
-def check_aggregate_group_predictions() -> None:
+def check_get_image_type() -> None:
+    assert get_image_type(patch_probabilities=[0.1, 0.2, 0.3], probability_threshold=0.5, count_threshold=2) == CLEAN_LABEL, (
+        "no moire window must decide clean"
+    )
+    assert get_image_type(patch_probabilities=[0.9, 0.9], probability_threshold=0.5, count_threshold=2) == CLEAN_LABEL, (
+        "the criterion is strict: exactly N moire windows still decide clean"
+    )
+    assert get_image_type(patch_probabilities=[0.9, 0.9, 0.9], probability_threshold=0.5, count_threshold=2) == MOIRE_LABEL, (
+        "N + 1 moire windows must decide moire (the early-exit point)"
+    )
+    long_stream = [0.9, 0.9, 0.9] + [0.0] * 997
+    assert get_image_type(patch_probabilities=long_stream, probability_threshold=0.5, count_threshold=2) == MOIRE_LABEL, (
+        "the verdict must hold over a long window stream (early exit stops the walk at moire window N + 1)"
+    )
+    assert get_image_type(patch_probabilities=[0.9] * 23, probability_threshold=0.5) == MOIRE_LABEL, (
+        "the default count threshold must be PATCH_MOIRE_COUNT_THRESHOLD (more than 20 of 81)"
+    )
+    assert get_image_type(patch_probabilities=[0.9] * 20, probability_threshold=0.5) == CLEAN_LABEL, (
+        "exactly PATCH_MOIRE_COUNT_THRESHOLD moire windows must stay clean at the defaults"
+    )
+    assert get_image_type(patch_probabilities=[0.5, 0.5, 0.5], probability_threshold=0.5, count_threshold=2) == MOIRE_LABEL, (
+        "a window is moire at probability >= threshold (the boundary probability counts)"
+    )
+    assert get_image_type(patch_probabilities=[0.4999, 0.4999, 0.4999], probability_threshold=0.5, count_threshold=2) == CLEAN_LABEL, (
+        "a window below the probability threshold never counts as moire"
+    )
+    print("ok: get_image_type decides moire only when MORE THAN count_threshold windows hit the probability threshold")
+
+
+def check_evaluate_patches() -> None:
     stats = {
         "loss": 0.25,
         "accuracy": 0.25,
-        "labels": np.asarray(a=[1, 1, 0, 0], dtype=np.int64),
-        "probabilities": np.asarray(a=[0.8, 0.6, 0.1, 0.3], dtype=np.float64),
+        "labels": np.asarray(a=[1, 0, 0, 1], dtype=np.int64),
+        "probabilities": np.asarray(a=[0.4, 0.6, 0.1, 0.3], dtype=np.float64),
     }
-    image_stats = aggregate_group_predictions(stats=stats, image_index=np.asarray(a=[0, 0, 5, 5], dtype=np.int64))
-    assert image_stats["num_images"] == 2 and image_stats["num_patches"] == 4, "counts must reflect images vs patches"
-    assert image_stats["group_counts"].tolist() == [2, 2], "group_counts must count patches per image"
-    np.testing.assert_allclose(actual=image_stats["probabilities"], desired=[0.7, 0.2])
-    assert image_stats["labels"].tolist() == [1, 0], "patches of one image must share their source label"
-    expected_predictions = (np.asarray(a=[0.7, 0.2]) >= CLASSIFICATION_THRESHOLD).astype(dtype=np.int64)
-    assert image_stats["accuracy"] == float(np.mean(a=expected_predictions == [1, 0])), (
-        "accuracy must be recomputed per image at the shared threshold"
+    metrics = evaluate_patches(stats=stats, threshold=CLASSIFICATION_THRESHOLD)
+    assert metrics["patch_threshold"] == CLASSIFICATION_THRESHOLD, "the used patch threshold must be reported"
+    assert metrics["patch_num_samples"] == 4, "every patch of the pass must be scored"
+    assert metrics["patch_loss"] == 0.25, "the pass's mean patch BCE must pass through"
+    assert metrics["patch_counts"] == {"tn": 1, "fp": 1, "fn": 2, "tp": 0}, (
+        "standard counts: true moire predicted clean is fn, true clean predicted moire is fp"
     )
-    assert image_stats["loss"] == 0.25, "loss must pass through unchanged (patch-level mean BCE)"
-
-    empty = aggregate_group_predictions(
-        stats={"loss": None, "accuracy": 0.0, "labels": [], "probabilities": []},
-        image_index=np.asarray(a=[], dtype=np.int64),
+    assert metrics["patch_confusion_matrix"]["matrix"] == [[1, 1], [2, 0]], "rows actual / columns predicted in class order"
+    assert metrics["patch_accuracy"] == 0.25, "patch accuracy must follow the shared-threshold decisions"
+    assert metrics["patch_precision"] == 0.0 and metrics["patch_recall"] == 0.0 and metrics["patch_f1"] == 0.0, (
+        "zero tp must degrade precision / recall / F1 to 0"
     )
-    assert empty["num_images"] == 0 and empty["accuracy"] == 0.0, "zero patches must aggregate to an empty, well-defined result"
+    assert "patch_roc_auc" in metrics, "two classes present must yield a ROC-AUC"
 
-    for bad_index in (
-        np.asarray(a=[0, 0, 5], dtype=np.int64),
-        np.asarray(a=[0, 0, 5, 5, 5], dtype=np.int64),
-    ):
-        try:
-            aggregate_group_predictions(stats=stats, image_index=bad_index)
-        except ValueError:
-            continue
-        raise AssertionError("length mismatches between stats and image_index must raise ValueError")
-    conflicting = {
-        "loss": 0.0,
-        "accuracy": 0.0,
-        "labels": np.asarray(a=[1, 0], dtype=np.int64),
-        "probabilities": np.asarray(a=[0.6, 0.4], dtype=np.float64),
-    }
-    try:
-        aggregate_group_predictions(stats=conflicting, image_index=np.asarray(a=[7, 7], dtype=np.int64))
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("conflicting labels inside one image must raise ValueError")
-    print("ok: per-patch predictions average into per-image decisions with validation of lengths and labels")
+    shifted = evaluate_patches(stats=stats, threshold=0.35)
+    assert shifted["patch_counts"] == {"tn": 1, "fp": 1, "fn": 1, "tp": 1} and shifted["patch_accuracy"] == 0.5, (
+        "lowering the threshold must rescore every patch decision"
+    )
+
+    lossless = evaluate_patches(
+        stats={
+            "loss": None,
+            "accuracy": 0.0,
+            "labels": np.asarray(a=[1, 0], dtype=np.int64),
+            "probabilities": np.asarray(a=[0.9, 0.1], dtype=np.float64),
+        }
+    )
+    assert "patch_loss" not in lossless, "a missing loss must not fake a patch_loss entry"
+    print("ok: evaluate_patches scores every patch of the pass with standard TP/FP/FN/TN counting")
 
 
 def check_aggregate_group_patch_counts() -> None:
@@ -261,32 +271,6 @@ def check_aggregate_group_patch_counts() -> None:
         err_msg="raising the per-patch probability threshold must shrink the moire patch counts",
     )
 
-    default_count_stats, default_flat = whole_image_patch_count_metrics(stats=stats, image_index=index)
-    assert default_flat["patch_count_threshold"] == PATCH_MOIRE_COUNT_THRESHOLD, (
-        "omitting count_threshold must fall back to the config default"
-    )
-
-    count_stats, flat = whole_image_patch_count_metrics(stats=stats, image_index=index, count_threshold=1)
-    assert flat["patch_count_threshold"] == 1 and flat["patch_count_probability_threshold"] == CLASSIFICATION_THRESHOLD, (
-        "both criterion thresholds must be reported in the flat metrics"
-    )
-    assert flat["patch_count_accuracy"] == 1.0, "2-of-2 moire patches and 0-of-2 must both decide correctly at N=1"
-    assert flat["patch_count_confusion_matrix"]["matrix"] == [[1, 0], [0, 1]], (
-        "the patch-count confusion matrix must hold the whole-image decisions"
-    )
-    np.testing.assert_allclose(
-        actual=[flat["patch_count_mean_moire_patches_moire"], flat["patch_count_mean_moire_patches_clean"]],
-        desired=[2.0, 0.0],
-        err_msg="mean moire patch counts must average per true class",
-    )
-    assert flat["patch_count_patches_per_image"] == 2, "patches per image must divide evenly"
-
-    boundary, boundary_flat = whole_image_patch_count_metrics(stats=stats, image_index=index, count_threshold=2)
-    assert boundary_flat["patch_count_accuracy"] == 0.5 and boundary_flat["patch_count_recall"] == 0.0, (
-        "the criterion must be strict: exactly N moire patches still decide clean, so the moire image is missed"
-    )
-    assert boundary["probabilities"].tolist() == [2.0, 0.0], "the boundary check must reuse the same per-image counts"
-
     for bad_index in (
         np.asarray(a=[0, 0, 5], dtype=np.int64),
         np.asarray(a=[0, 0, 5, 5, 5], dtype=np.int64),
@@ -308,16 +292,101 @@ def check_aggregate_group_patch_counts() -> None:
         pass
     else:
         raise AssertionError("conflicting labels inside one image must raise ValueError")
-    print("ok: per-patch moire predictions count into strict more-than-N whole-image decisions")
+    print("ok: per-patch moire predictions count into per-image moire-window counts with validation of lengths and labels")
 
 
-def check_val_patches_per_image() -> None:
-    full_grid_count = len(patch_grid_positions(image_width=PATCH_BASE_SIZE, image_height=PATCH_BASE_SIZE))
-    assert 0 < VAL_PATCHES_PER_IMAGE <= full_grid_count, (
-        f"VAL_PATCHES_PER_IMAGE ({VAL_PATCHES_PER_IMAGE}) must be a deterministic subset of the "
-        f"{full_grid_count}-patch full grid"
+def check_evaluate_images() -> None:
+    stats = {
+        "loss": 0.25,
+        "accuracy": 0.25,
+        "labels": np.asarray(a=[1, 1, 0, 0], dtype=np.int64),
+        "probabilities": np.asarray(a=[0.8, 0.6, 0.1, 0.3], dtype=np.float64),
+    }
+    index = np.asarray(a=[0, 0, 5, 5], dtype=np.int64)
+    image_stats, metrics = evaluate_images(stats=stats, image_index=index, count_threshold=1)
+    assert image_stats["num_images"] == 2 and image_stats["num_patches"] == 4, "counts must reflect images vs patches"
+    assert image_stats["group_counts"].tolist() == [2, 2], "group_counts must count patches per image"
+    assert image_stats["labels"].tolist() == [1, 0], "patches of one image must share their source label"
+    np.testing.assert_allclose(
+        actual=image_stats["probabilities"],
+        desired=[2.0, 0.0],
+        err_msg="per-image values must be the moire-window counts (2 and 0 at the 0.5 probability threshold)",
     )
-    print(f"ok: VAL_PATCHES_PER_IMAGE={VAL_PATCHES_PER_IMAGE} is a valid subset of the {full_grid_count}-patch grid")
+    assert image_stats["predictions"].tolist() == [1, 0], "2 > 1 moire windows must decide moire, 0 windows clean"
+    assert metrics["image_count_threshold"] == 1, "the used count threshold must be reported"
+    assert metrics["image_probability_threshold"] == CLASSIFICATION_THRESHOLD, "the used probability threshold must be reported"
+    assert metrics["image_num_samples"] == 2, "one decision per image"
+    assert metrics["image_num_patches"] == 4 and metrics["image_patches_per_image"] == 2, "patch coverage must be reported"
+    assert metrics["image_counts"] == {"tn": 1, "fp": 0, "fn": 0, "tp": 1}, "standard image-level counts"
+    assert metrics["image_confusion_matrix"]["matrix"] == [[1, 0], [0, 1]], "the image confusion matrix must hold the whole-image decisions"
+    assert metrics["image_accuracy"] == 1.0 and metrics["image_f1"] == 1.0, "both images decide correctly at N=1"
+    np.testing.assert_allclose(
+        actual=[metrics["image_mean_moire_windows_moire"], metrics["image_mean_moire_windows_clean"]],
+        desired=[2.0, 0.0],
+        err_msg="mean moire-window counts must average per true class",
+    )
+
+    default_image_stats, default_metrics = evaluate_images(stats=stats, image_index=index)
+    assert default_metrics["image_count_threshold"] == PATCH_MOIRE_COUNT_THRESHOLD, (
+        "omitting count_threshold must fall back to the config default"
+    )
+    assert default_image_stats["predictions"].tolist() == [0, 0], "2 moire windows must stay clean under the default N=20"
+
+    boundary_stats, boundary_metrics = evaluate_images(stats=stats, image_index=index, count_threshold=2)
+    assert boundary_stats["predictions"].tolist() == [0, 0], (
+        "the criterion is strict: exactly N moire windows still decide clean"
+    )
+    assert boundary_metrics["image_counts"] == {"tn": 1, "fp": 0, "fn": 1, "tp": 0}, "the moire image is missed at the boundary"
+    assert boundary_metrics["image_recall"] == 0.0, "the missed moire image must zero the image recall"
+
+    false_positive_stats = {
+        "loss": 0.0,
+        "accuracy": 0.0,
+        "labels": np.asarray(a=[0, 0, 0, 0], dtype=np.int64),
+        "probabilities": np.asarray(a=[0.9, 0.9, 0.9, 0.1], dtype=np.float64),
+    }
+    _, false_positive_metrics = evaluate_images(
+        stats=false_positive_stats,
+        image_index=np.asarray(a=[0, 0, 0, 0], dtype=np.int64),
+        count_threshold=1,
+    )
+    assert false_positive_metrics["image_counts"]["fp"] == 1 and false_positive_metrics["image_counts"]["fn"] == 0, (
+        "true clean decided moire is a false positive, not a false negative"
+    )
+    assert false_positive_metrics["image_precision"] == 0.0, "a moire verdict on clean-only data must zero the precision"
+
+    _, strict_probability_metrics = evaluate_images(
+        stats=stats,
+        image_index=index,
+        count_threshold=1,
+        probability_threshold=0.65,
+    )
+    assert strict_probability_metrics["image_counts"] == {"tn": 1, "fp": 0, "fn": 1, "tp": 0}, (
+        "raising the per-window probability threshold must shrink the moire-window counts (1 > 1 fails)"
+    )
+
+    for bad_index in (
+        np.asarray(a=[0, 0, 5], dtype=np.int64),
+        np.asarray(a=[0, 0, 5, 5, 5], dtype=np.int64),
+    ):
+        try:
+            evaluate_images(stats=stats, image_index=bad_index, count_threshold=1)
+        except ValueError:
+            continue
+        raise AssertionError("length mismatches between stats and image_index must raise ValueError")
+    conflicting = {
+        "loss": 0.0,
+        "accuracy": 0.0,
+        "labels": np.asarray(a=[1, 0], dtype=np.int64),
+        "probabilities": np.asarray(a=[0.6, 0.4], dtype=np.float64),
+    }
+    try:
+        evaluate_images(stats=conflicting, image_index=np.asarray(a=[7, 7], dtype=np.int64), count_threshold=1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("conflicting labels inside one image must raise ValueError")
+    print("ok: evaluate_images groups the patch pass and decides whole images by the strict more-than-N criterion")
 
 
 def check_patch_transforms() -> None:
@@ -351,29 +420,30 @@ def check_report_writes_self_contained_html() -> None:
             "best_val_f1": 0.78,
         }
         test_metrics = {
-            "threshold": 0.5,
-            "num_samples": 4,
-            "accuracy": 0.75,
-            "precision": 0.8,
-            "recall": 0.7,
-            "f1": 0.74,
-            "test_loss": 0.31,
-            "checkpoint_epoch": 2,
-            "num_test_patches": 324,
+            "patch_threshold": 0.5,
+            "patch_num_samples": 324,
+            "patch_loss": 0.31,
             "patch_accuracy": 0.71,
-            "confusion_matrix": {"matrix": [[3, 1], [0, 4]], "counts": {"tn": 3, "fp": 1, "fn": 0, "tp": 4}},
-            "patch_count_threshold": 20,
-            "patch_count_probability_threshold": 0.5,
-            "patch_count_accuracy": 0.9,
-            "patch_count_precision": 0.85,
-            "patch_count_recall": 0.88,
-            "patch_count_f1": 0.86,
-            "patch_count_num_images": 4,
-            "patch_count_num_patches": 324,
-            "patch_count_patches_per_image": 81,
-            "patch_count_mean_moire_patches_clean": 1.2,
-            "patch_count_mean_moire_patches_moire": 77.5,
-            "patch_count_confusion_matrix": {"matrix": [[3, 1], [2, 2]]},
+            "patch_precision": 0.8,
+            "patch_recall": 0.7,
+            "patch_f1": 0.74,
+            "patch_roc_auc": 0.91,
+            "patch_confusion_matrix": {"matrix": [[3, 1], [0, 4]]},
+            "patch_counts": {"tn": 3, "fp": 1, "fn": 0, "tp": 4},
+            "checkpoint_epoch": 2,
+            "image_count_threshold": 20,
+            "image_probability_threshold": 0.5,
+            "image_num_samples": 4,
+            "image_num_patches": 324,
+            "image_patches_per_image": 81,
+            "image_accuracy": 0.9,
+            "image_precision": 0.85,
+            "image_recall": 0.88,
+            "image_f1": 0.86,
+            "image_mean_moire_windows_clean": 1.2,
+            "image_mean_moire_windows_moire": 77.5,
+            "image_confusion_matrix": {"matrix": [[3, 1], [2, 2]]},
+            "image_counts": {"tn": 3, "fp": 1, "fn": 2, "tp": 2},
         }
         report_path = output_root / "report.html"
         write_training_report(
@@ -383,30 +453,37 @@ def check_report_writes_self_contained_html() -> None:
             test_metrics=test_metrics,
             images=[
                 ("training curves", figure_path),
-                ("confusion matrix", output_root / "confusion.png"),
+                ("patch confusion matrix", output_root / "patch_confusion_matrix.png"),
+                ("image confusion matrix", output_root / "image_confusion_matrix.png"),
             ],
-            notes=["patch mode averages per-patch probabilities into per-image decisions"],
+            notes=["the sliding-window evaluation reports patch-level and image-level metrics"],
         )
         html = report_path.read_text(encoding="utf-8")
         assert report_path.is_file() and html.startswith("<!DOCTYPE html>"), "the report must be a standalone HTML document"
         assert "data:image/png;base64," in html, "existing figures must be embedded as base64 data URIs"
-        assert "not written (missing confusion.png)" in html, "missing figures must degrade to a caption note"
-        assert "patch grid (--patches)" in html and "324" in html and "patch-level accuracy" in html, (
-            "run settings and patch-aware test metrics must be rendered"
+        assert "not written (missing patch_confusion_matrix.png)" in html and (
+            "not written (missing image_confusion_matrix.png)" in html
+        ), "missing figures must degrade to a caption note"
+        assert "Held-out test evaluation — patch level (evaluate_patches)" in html and (
+            "Held-out test evaluation — image level (evaluate_images)" in html
+        ), "the test evaluation must split into the patch-level and image-level sections"
+        assert "patch grid (--patches)" in html and "324" in html and "patch accuracy" in html, (
+            "run settings and patch-level test metrics must be rendered"
         )
-        assert "0.7800" in html, "float metrics must be formatted to four decimals"
-        assert "patch-count threshold" in html and "patch-count accuracy" in html, (
-            "the patch-count criterion rows must be rendered in the test metrics table"
+        assert "0.7100" in html and "0.8600" in html, "float metrics must be formatted to four decimals"
+        assert "image criterion threshold" in html and "image accuracy" in html, (
+            "the image-level rows must render in the image metrics table"
         )
-        assert "image is moire when more than 20 patches are moire" in html, (
-            "the patch-count confusion matrix heading must state the criterion"
+        assert "{\'tn\':" not in html and "counts" not in html.replace("counts must", ""), "raw count dicts must not leak into the tables"
+        assert "image is moire when more than 20 windows are moire" in html, (
+            "the image-level confusion matrix heading must state the criterion"
         )
         assert html.count("<h3>") == 2, (
-            "both the probability-threshold and the patch-count confusion matrix must carry a heading"
+            "both the per-window and the whole-image confusion matrix must carry a heading"
         )
         assert 'src="http' not in html and 'href="http' not in html, "the report must not reference external resources"
         assert "test evaluation skipped" not in html, "test metrics were given, so the test section must render"
-    print("ok: write_training_report renders a self-contained HTML report with embedded figures and graceful gaps")
+    print("ok: write_training_report renders patch-level and image-level test sections with both confusion matrices")
 
 
 def main() -> None:
@@ -414,9 +491,10 @@ def main() -> None:
     check_build_patch_entries()
     check_patch_dataset_fetch()
     check_patch_base_cache()
-    check_aggregate_group_predictions()
+    check_get_image_type()
+    check_evaluate_patches()
     check_aggregate_group_patch_counts()
-    check_val_patches_per_image()
+    check_evaluate_images()
     check_patch_transforms()
     check_report_writes_self_contained_html()
     print("all patch-grid sanity checks passed")

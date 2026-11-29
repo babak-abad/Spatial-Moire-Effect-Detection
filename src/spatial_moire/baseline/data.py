@@ -18,8 +18,6 @@ from config import (
     COLOR_JITTER_HUE,
     COLOR_JITTER_SATURATION,
     DEFAULT_SEED,
-    EVAL_CROP_SIZE,
-    EVAL_RESIZE_SIZE,
     IMAGENET_MEAN,
     IMAGENET_STD,
     IMAGE_COLOR_MODE,
@@ -255,8 +253,8 @@ class patch_moire_dataset(moire_dataset):
     image — and __getitem__ returns one (patch, label) pair (base_size resize +
     grid crop, fully deterministic: no random crops, flips or moire
     synthesis). image_index aligns every entry with its source sample, so
-    per-patch probabilities can be averaged back into per-image decisions
-    (aggregate_group_predictions in baseline/metrics.py).
+    per-patch probabilities can be grouped back into whole-image decisions
+    (evaluate_images in baseline/metrics.py).
 
     Every fetch crops its patch from a bounded per-worker cache of decoded
     base images (base_cache_size entries, FIFO; 0 disables the cache and
@@ -440,20 +438,6 @@ def build_patch_train_transform() -> transforms.Compose:
                 saturation=COLOR_JITTER_SATURATION,
                 hue=COLOR_JITTER_HUE,
             ),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
-        ]
-    )
-
-
-def build_eval_transform(
-    resize_size: int = EVAL_RESIZE_SIZE,
-    crop_size: int = EVAL_CROP_SIZE,
-) -> transforms.Compose:
-    return transforms.Compose(
-        [
-            transforms.Resize(size=(resize_size, resize_size)),
-            transforms.CenterCrop(size=crop_size),
             transforms.ToTensor(),
             transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
         ]

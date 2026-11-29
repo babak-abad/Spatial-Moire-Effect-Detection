@@ -115,22 +115,22 @@ assignments — come from `src/config.py` (see [Dataset and splits](#dataset-and
 # Train, validate and test-evaluate the ResNet-18 baseline in one run
 # (writes best_model.pt, history.json, training_curves.png,
 # training_report.html and, when the test folder lists hold a source,
-# test_metrics.json + confusion_matrix.png into results/baseline_resnet18)
+# test_metrics.json + patch_confusion_matrix.png + image_confusion_matrix.png
+# into results/baseline_resnet18)
 python src/train_baseline.py
 
 # Patch (tiled) variant: slice every image into the deterministic
-# 224x224 / 96px patch grid over the 1024x1024 base image, train on single
-# patches, and average each image's patch probabilities back into per-image
-# validation / test decisions (same artifacts under
-# results/baseline_resnet18_patches; moire / group augmentation is off)
+# 224x224 / 96px patch grid over the 1024x1024 base image and train on
+# single patches (same artifacts under results/baseline_resnet18_patches;
+# moire / group augmentation is off)
 python src/train_baseline.py --patches
 
 # Re-evaluate the trained checkpoint on the config test folder lists
-# (test_metrics.json + confusion_matrix.png next to the checkpoint)
+# (test_metrics.json + patch_confusion_matrix.png + image_confusion_matrix.png
+# next to the checkpoint)
 python src/evaluate.py
 
-# Re-evaluate the patch-mode checkpoint the same way (full per-image patch
-# grid, per-image decisions)
+# Re-evaluate the patch-mode checkpoint (looks in the patch-mode output dir)
 python src/evaluate.py --patches
 
 # Ad hoc / cross-dataset check on explicit folder pairs — e.g. the
@@ -149,26 +149,32 @@ folder lists in `src/config.py`: with no validation source training runs
 without validation (the checkpoint is the final epoch); with no test source
 the test evaluation is skipped. Every run also writes
 `training_report.html` — a self-contained summary (run settings, per-epoch
-history, best checkpoint, held-out test metrics and the PNG figures embedded
-as base64) that renders offline with no external resources.
+history, best checkpoint, the held-out test evaluation split into the
+patch-level and image-level sections with both confusion matrices, and the
+PNG figures embedded as base64) that renders offline with no external
+resources.
 
-In patch mode the decisions of per-epoch validation and the held-out test
-evaluation are per-image: the model scores every patch of an image and the
-patch probabilities average into one decision (validation walks
-`VAL_PATCHES_PER_IMAGE` evenly spaced patches per image, the test evaluation
-the full grid). The reported loss stays the mean per-patch BCE and
-`patch_accuracy` in the test metrics keeps the raw patch-level accuracy of
-the same pass. Patch fetches decode each source image to its base form once
-per DataLoader worker and crop the grid patches from a bounded FIFO cache of
-`PATCH_BASE_CACHE_SIZE` decoded bases (0 disables it) — pixel-identical to
-re-decoding per patch, but one decode per image instead of one per patch on
-the full-grid passes.
+Every evaluation stage is sliding-window based in both modes: per-epoch
+validation scores every patch of the full per-image grid (`evaluate_patches`
+— no window or patch selection), and the held-out test evaluation runs one
+sliding-window pass of the best checkpoint reporting both the patch-level
+metrics (`evaluate_patches`) and the whole-image decisions (`evaluate_images`:
+an image counts as moire when more than `PATCH_MOIRE_COUNT_THRESHOLD` of its
+grid windows are individually predicted moire). The reported loss is the
+mean per-patch BCE. Patch fetches decode each source image to its base form
+once per DataLoader worker and crop the grid patches from a bounded FIFO
+cache of `PATCH_BASE_CACHE_SIZE` decoded bases (0 disables it) —
+pixel-identical to re-decoding per patch, but one decode per image instead
+of one per patch on the full-grid passes.
 
 Useful flags: `--epochs`, `--batch-size`, `--seed` (train — fixes the
-augmentation and DataLoader draws for reproducibility), `--patches` (train /
-evaluate — the patch-grid mode above), `--moire-augment-prob`,
-`--group-augment`, `--threshold` (train — decision threshold of the test
-evaluation), `--model-dir`, `--clean-folders`, `--moire-folders`,
+augmentation and DataLoader draws for reproducibility), `--patches` (train —
+the patch-grid mode above; evaluate — look for the checkpoint in the
+patch-mode output dir), `--moire-augment-prob`, `--group-augment`,
+`--threshold` (per-patch moire probability of the sliding-window
+evaluation), `--patch-count-threshold` (whole-image criterion — an image
+counts as moire when more than this many windows are moire), `--model-dir`,
+`--clean-folders`, `--moire-folders`,
 `--output-dir`, `--threshold` (evaluate — checkpoint evaluation on the
 config test folder lists or on explicit clean/moire folder pairs),
 `--sampling`, `--groups` (sample generation), `--num-scenes`, `--passes`

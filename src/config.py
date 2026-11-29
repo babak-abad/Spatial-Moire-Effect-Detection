@@ -279,7 +279,7 @@ VAL_NUM_WORKERS_DIVISOR: int = 2
 
 # --- Training defaults ------------------------------------------------------------------------
 DEFAULT_SEED: int = 42
-TRAIN_EPOCHS: int = 1
+TRAIN_EPOCHS: int = 10
 TRAIN_BATCH_SIZE: int = 128
 TRAIN_NUM_WORKERS: int = 8
 TRAIN_PRETRAINED: bool = True
